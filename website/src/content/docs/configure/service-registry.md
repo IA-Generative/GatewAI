@@ -287,6 +287,29 @@ services:
 
 See the [Helm chart](../set-up/helm.md#backend-pools) for the equivalent `values.yaml` schema and the [metrics reference](../reference/metrics.md#backend-pools) for `gatewai_backend_pool_*`.
 
+### Prefix-affinity routing (`routing_logic`)
+
+Set `routing_logic: prefix_affinity` on a pool to send each request to the vLLM pod most likely to already hold its prompt prefix in KV cache, instead of letting kube-proxy scatter requests. The gateway expands each member Service URL to its ready pod IPs (polling the EndpointSlice API) and ranks pods by rendezvous hash of the prompt prefix. Among the top `spread` pods, the least loaded (in-flight requests on this replica) goes first.
+
+```yaml
+backend_pools:
+  vllm-llama3:
+    routing_logic: prefix_affinity
+    prefix_affinity:              # optional
+      key: system_plus_first_user # or first_n_tokens
+      depth: 512                  # characters, first_n_tokens only
+      spread: 2                   # 1 = strict affinity, no load relief
+    members:
+      - url: "http://vllm.infra-vllm-stack.svc.cluster.local:8000"
+```
+
+- Member URLs must be in-cluster Service names (`<svc>.<ns>.svc[...]`).
+- vLLM must run with `--enable-prefix-caching`, otherwise affinity brings no benefit.
+- The gateway needs `get,list,watch` on `endpointslices` (`discovery.k8s.io`) in the model namespace — enable `rbac.endpointSliceDiscovery` in the [Helm chart](../set-up/helm.md).
+- Per-member `rate_limit`/`max_concurrent` are not enforced under prefix affinity (the member Service is expanded to pod URLs); pool-wide limits still apply.
+- Falls back to weighted routing when discovery is unavailable (off-cluster, missing RBAC, no ready pods) or the request has no extractable key.
+- Adding a `prefix_affinity` pool or member needs a restart; other config hot-reloads normally.
+
 ## Input adapter (`input_adapter`)
 
 Some backends (vision / OCR models, for instance) speak **only** `/v1/chat/completions`. An `input_adapter` is a config-driven stage that turns a client's **multipart file upload** into an OpenAI chat-completions JSON body, then hands it to the regular JSON / [LLM proxy](llm-proxy.md) pipeline. Quota (`token_limits`), the response cache, guardrails and metrics therefore apply unchanged — no per-model code and no custom route.
