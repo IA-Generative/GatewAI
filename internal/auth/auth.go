@@ -691,10 +691,3 @@ func discoverOIDCEndpoints(issuer string) (jwksURI, introspectionEndpoint string
 	}
 	return meta.JWKSURI, meta.IntrospectionEndpoint, nil
 }
-
-// discoverJWKSURL fetches the OpenID Connect metadata for issuer and returns
-// the jwks_uri field. Kept for backward compatibility.
-func discoverJWKSURL(issuer string) (string, error) {
-	jwksURI, _, err := discoverOIDCEndpoints(issuer)
-	return jwksURI, err
-}

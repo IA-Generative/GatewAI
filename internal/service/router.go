@@ -38,14 +38,6 @@ func (ar *AffinityRouter) Acquire(url string) func() {
 	return ar.load.Acquire(url)
 }
 
-func (ar *AffinityRouter) Affinity(def *Def) bool {
-	if ar == nil || ar.resolver == nil || def.RoutingLogic != "prefix_affinity" {
-		return false
-	}
-	c, expanded := ar.expand(def)
-	return expanded && len(c) >= 2
-}
-
 // expand clones each member per pod; a member with no pods stays as its Service URL.
 func (ar *AffinityRouter) expand(def *Def) (out []Backend, expanded bool) {
 	for _, m := range def.Backends {
