@@ -1763,3 +1763,85 @@ func TestLoad_Validate_BudgetGroup_CollidesWithModelName(t *testing.T) {
 		t.Error("expected error: budget_group name collides with an ungrouped model")
 	}
 }
+
+func TestLoad_LoadShedding_Validation(t *testing.T) {
+	const head = `
+s3:
+  endpoint: https://s3.example.com
+  region: us-east-1
+  bucket: my-bucket
+redis:
+  addr: "localhost:6379"
+auth:
+  mode: proxy
+services:
+  - type: llm
+    model: gpt-4o
+    inference_url: "http://llm.svc"
+`
+	const classOK = `
+    classes:
+      - name: bulk
+        match: { groups: [free] }
+        delay_at: 70
+        block_at: 85
+`
+	const base = `
+    enabled: true
+    signal: { kv_cache_perc: true, max_waiting: 8 }
+    refresh: 3s
+    delay_max: 2s
+    release_margin: 10
+`
+	tests := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{"valid global", head + "load_shedding:" + base + classOK, ""},
+		{"disabled skips validation", head + "load_shedding:\n    enabled: false\n    refresh: bogus\n", ""},
+		{"absent", head, ""},
+		{"block below delay", head + "load_shedding:" + base + "    classes:\n      - { name: a, match: { groups: [g] }, delay_at: 80, block_at: 70 }\n", "block_at must be >= delay_at"},
+		{"threshold over 100", head + "load_shedding:" + base + "    classes:\n      - { name: a, match: { groups: [g] }, delay_at: 80, block_at: 101 }\n", "[0,100]"},
+		{"negative threshold", head + "load_shedding:" + base + "    classes:\n      - { name: a, match: { groups: [g] }, delay_at: -1, block_at: 50 }\n", "[0,100]"},
+		{"bad refresh", head + "load_shedding:" + strings.Replace(base, "refresh: 3s", "refresh: 0s", 1) + classOK, "refresh"},
+		{"bad delay_max", head + "load_shedding:" + strings.Replace(base, "delay_max: 2s", "delay_max: nope", 1) + classOK, "delay_max"},
+		{"bad margin", head + "load_shedding:" + strings.Replace(base, "release_margin: 10", "release_margin: 101", 1) + classOK, "release_margin"},
+		{"empty class name", head + "load_shedding:" + base + "    classes:\n      - { name: '', match: { groups: [g] }, delay_at: 1, block_at: 2 }\n", "name must not be empty"},
+		{"empty match", head + "load_shedding:" + base + "    classes:\n      - { name: a, match: {}, delay_at: 1, block_at: 2 }\n", "match must not be empty"},
+		{"omitted match", head + "load_shedding:" + base + "    classes:\n      - { name: a, delay_at: 1, block_at: 2 }\n", "match must not be empty"},
+		{"duplicate class name", head + "load_shedding:" + base + "    classes:\n      - { name: a, match: { groups: [g] }, delay_at: 1, block_at: 2 }\n      - { name: a, match: { groups: [g] }, delay_at: 1, block_at: 2 }\n", "duplicate"},
+		{"no classes", head + "load_shedding:" + base, "at least one class"},
+		{"no signal", head + "load_shedding:" + strings.Replace(base, "signal: { kv_cache_perc: true, max_waiting: 8 }", "signal: {}", 1) + classOK, "signal"},
+		{"requires auth mode", strings.Replace(head, "auth:\n  mode: proxy\n", "", 1) + "load_shedding:" + base + classOK, "auth.mode"},
+		{"pool override invalid", head + `
+backend_pools:
+  p:
+    members: [{ url: "http://a" }]
+    load_shedding:
+      enabled: true
+      signal: { kv_cache_perc: true }
+      refresh: 3s
+      delay_max: 2s
+      classes:
+        - { name: a, match: { groups: [g] }, delay_at: 90, block_at: 10 }
+`, "backend_pools[p].load_shedding"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := config.Load(writeConfig(t, tt.yaml))
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if tt.name == "valid global" && (!cfg.LoadShedding.Enabled || cfg.LoadShedding.RefreshDuration() != 3*time.Second || len(cfg.LoadShedding.Classes) != 1) {
+					t.Errorf("parsed config wrong: %+v", cfg.LoadShedding)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("got err %v, want substring %q", err, tt.wantErr)
+			}
+		})
+	}
+}

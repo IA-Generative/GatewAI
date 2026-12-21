@@ -210,6 +210,19 @@ var (
 		Help: "Requests rejected because a backend_pools concurrency limit was saturated.",
 	}, []string{"pool"})
 
+	// LoadShedTotal counts requests delayed or rejected by load shedding.
+	LoadShedTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "gatewai_load_shed_total",
+		Help: "Requests delayed or blocked by load shedding, by pool, class and action (delayed|blocked).",
+	}, []string{"pool", "class", "action"})
+
+	// BackendSaturation is the latest per-pool engine saturation seen by the
+	// load-shedding collector (signal: kv_cache in percent, waiting in requests).
+	BackendSaturation = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "gatewai_backend_saturation",
+		Help: "Latest backend_pools saturation signal from engine metrics.",
+	}, []string{"pool", "signal"})
+
 	// BackendPoolRateLimitErrorsTotal counts Redis errors during backend_pools
 	// rate-limit checks (fail-open — the attempt is allowed through on error).
 	BackendPoolRateLimitErrorsTotal = promauto.NewCounterVec(prometheus.CounterOpts{

@@ -122,6 +122,39 @@ func buildPoolMemberLimits(pools map[string]config.BackendPoolConfig) map[string
 // pair that actually determines probe behavior. Without this, backend_pools
 // sharing a URL across multiple service aliases would be probed once per
 // alias instead of once per physical backend.
+// saturationTargets lists, per load-shedding-enabled pool, the pods to scrape:
+// the discovered pods behind each member Service when a resolver knows them,
+// else the member URL itself.
+func saturationTargets(defs []*service.Def, ls *llmproxy.LoadShedder, resolver service.PodResolver) []llmproxy.PoolTarget {
+	seen := make(map[string]bool)
+	var out []llmproxy.PoolTarget
+	for _, d := range defs {
+		if d.PoolName == "" || seen[d.PoolName] {
+			continue
+		}
+		if _, on := ls.For(d.PoolName); !on {
+			continue
+		}
+		seen[d.PoolName] = true
+		pt := llmproxy.PoolTarget{Pool: d.PoolName}
+		for _, b := range d.Backends {
+			var pods []string
+			if resolver != nil {
+				pods = resolver.Pods(b.URL)
+			}
+			if len(pods) == 0 {
+				pt.Targets = append(pt.Targets, llmproxy.ScrapeTarget{URL: b.URL, Headers: b.Headers})
+				continue
+			}
+			for _, p := range pods {
+				pt.Targets = append(pt.Targets, llmproxy.ScrapeTarget{URL: p, Headers: b.Headers})
+			}
+		}
+		out = append(out, pt)
+	}
+	return out
+}
+
 func dedupeProbeTargets(defs []*service.Def) []llmproxy.ProbeTarget {
 	type key struct{ url, healthPath string }
 	seen := make(map[key]bool)
@@ -482,9 +515,11 @@ func main() {
 
 	// Created once; new prefix_affinity pools/members need a restart.
 	var affinityRouter *service.AffinityRouter
+	var podResolver service.PodResolver
 	if urls := prefixAffinityMemberURLs(cfg.BackendPools); len(urls) > 0 {
 		resolver := discovery.NewEndpointSliceResolver(urls, 0)
 		resolver.Start(context.Background())
+		podResolver = resolver
 		affinityRouter = service.NewAffinityRouter(resolver, service.NewInFlightTracker())
 		slog.Info("prefix-affinity routing enabled",
 			"member_services", len(urls), "discovery_active", resolver.Enabled())
@@ -501,6 +536,16 @@ func main() {
 	llmHandler.WithLangfuse(cfg.Otel.Enabled && cfg.Otel.Traces.Enabled && cfg.Otel.Traces.Langfuse.Enabled)
 	llmHandler.WithCircuitBreaker(breaker)
 	llmHandler.WithRouter(affinityRouter)
+	// Samples expire after 5 refresh intervals so a stalled collector reads as no signal.
+	satMaxAge := 30 * time.Second
+	if d := cfg.LoadShedding.RefreshDuration(); d > 0 {
+		satMaxAge = 5 * d
+	}
+	satView := llmproxy.NewSaturationView(satMaxAge)
+	var loadShedder atomic.Pointer[llmproxy.LoadShedder]
+	var loadShedderStarted atomic.Bool
+	loadShedder.Store(llmproxy.NewLoadShedder(cfg, satView))
+	llmHandler.WithLoadShedder(loadShedder.Load())
 	llmHandler.WithPoolSemaphore(concurrency.NewPoolSemaphore(cfg.BackendPools, redisClient.Raw())).
 		WithPoolLimiter(poolChecker(limiter)).
 		WithPriorityHeader(cfg.Server.PriorityHeader)
@@ -600,6 +645,12 @@ func main() {
 		llmHandler.WithLangfuse(newCfg.Otel.Enabled && newCfg.Otel.Traces.Enabled && newCfg.Otel.Traces.Langfuse.Enabled)
 		llmHandler.WithCircuitBreaker(breaker) // reuse the same breaker (state persists across reloads)
 		llmHandler.WithRouter(affinityRouter)
+		newShedder := llmproxy.NewLoadShedder(newCfg, satView)
+		if newShedder.Enabled() && !loadShedderStarted.Load() {
+			slog.Warn("load_shedding enabled but its metrics collector was not started at startup; restart the gateway")
+		}
+		loadShedder.Store(newShedder)
+		llmHandler.WithLoadShedder(newShedder)
 		if affinityRouter == nil && len(prefixAffinityMemberURLs(newCfg.BackendPools)) > 0 {
 			slog.Warn("prefix_affinity pool present but prefix-affinity routing was not enabled at startup; restart the gateway")
 		}
@@ -662,6 +713,16 @@ func main() {
 			})
 			slog.Info("llm backend active health probing enabled", "interval", cfg.CircuitBreaker.ProbeInterval)
 		}
+	}
+
+	if ls := loadShedder.Load(); ls.Enabled() {
+		interval := ls.Refresh()
+		client := &http.Client{Timeout: 2 * time.Second}
+		llmproxy.NewSaturationCollector(satView, client, func() []llmproxy.PoolTarget {
+			return saturationTargets(gcRegistry.Load().All(), loadShedder.Load(), podResolver)
+		}).Start(ctx, interval)
+		loadShedderStarted.Store(true)
+		slog.Info("load shedding enabled", "refresh", interval)
 	}
 
 	// ── Unified GC ────────────────────────────────────────────────────────────

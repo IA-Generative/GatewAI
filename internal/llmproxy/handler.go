@@ -61,6 +61,13 @@ type Handler struct {
 	poolSemaphore   *concurrency.ModelSemaphore // nil = backend_pools concurrency limiting disabled
 	priorityHeader  string                      // HTTP header that grants access to a pool's reserved concurrency slice
 	router          *service.AffinityRouter
+	loadShedder     *LoadShedder // nil = load shedding disabled
+}
+
+// WithLoadShedder attaches tier-aware load shedding. nil disables it.
+func (h *Handler) WithLoadShedder(ls *LoadShedder) *Handler {
+	h.loadShedder = ls
+	return h
 }
 
 func (h *Handler) WithRouter(ar *service.AffinityRouter) *Handler {
@@ -283,6 +290,9 @@ func (h *Handler) ServeJSON(w http.ResponseWriter, r *http.Request, def *service
 	// ── Pool concurrency ──────────────────────────────────────────────────────
 	// Acquired once per logical request (like the sync per-model semaphore),
 	// before backend selection — a cache hit above never reaches here.
+	if !h.admitLoad(w, r, def.PoolName) {
+		return
+	}
 	if def.PoolName != "" && h.poolSemaphore != nil {
 		isPriority := h.priorityHeader != "" && r.Header.Get(h.priorityHeader) != ""
 		acquired, usedReserved := h.poolSemaphore.TryAcquire(def.PoolName, isPriority)
@@ -652,6 +662,9 @@ func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, def *servi
 
 	// ── Pool concurrency ──────────────────────────────────────────────────────
 	// Acquired once per logical request, before backend selection.
+	if !h.admitLoad(w, r, def.PoolName) {
+		return
+	}
 	if def.PoolName != "" && h.poolSemaphore != nil {
 		isPriority := h.priorityHeader != "" && r.Header.Get(h.priorityHeader) != ""
 		acquired, usedReserved := h.poolSemaphore.TryAcquire(def.PoolName, isPriority)

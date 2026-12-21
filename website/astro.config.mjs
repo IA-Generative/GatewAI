@@ -46,6 +46,7 @@ export default defineConfig({
             { label: 'Access control',          slug: 'configure/access-control' },
             { label: 'Service registry',        slug: 'configure/service-registry' },
             { label: 'Priority routing',        slug: 'configure/priority-routing' },
+            { label: 'Load shedding',          slug: 'configure/load-shedding' },
             { label: 'LLM proxy',               slug: 'configure/llm-proxy' },
             { label: 'Rate limiting',           slug: 'configure/rate-limiting' },
             { label: 'PII guardrails',          slug: 'configure/guardrails' },
