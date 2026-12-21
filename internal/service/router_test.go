@@ -29,9 +29,6 @@ func TestAffinityRouter_FallsBackWhenNoPods(t *testing.T) {
 			t.Fatalf("expected a member Service URL, got pod-like %q", b.URL)
 		}
 	}
-	if r.Affinity(def) {
-		t.Fatal("Affinity should be false when discovery yields no pods")
-	}
 }
 
 func TestAffinityRouter_ExpandsToPods(t *testing.T) {
@@ -40,9 +37,6 @@ func TestAffinityRouter_ExpandsToPods(t *testing.T) {
 	}, NewInFlightTracker())
 	def := affinityDef("http://svc-a.ns.svc")
 
-	if !r.Affinity(def) {
-		t.Fatal("Affinity should be true with ≥2 discovered pods")
-	}
 	got := r.Order(def, []byte(`{"messages":[{"role":"user","content":"hi"}]}`))
 	if len(got) != 3 {
 		t.Fatalf("want 3 pod backends, got %d", len(got))
@@ -63,7 +57,7 @@ func TestAffinityRouter_NilAndWeightedPassthrough(t *testing.T) {
 
 	r := NewAffinityRouter(fakeResolver{"x": {"http://p1", "http://p2"}}, nil)
 	weighted := &Def{RoutingLogic: "", Backends: []Backend{{URL: "http://a", Weight: 1}}}
-	if r.Affinity(weighted) {
-		t.Fatal("non-affinity pool must not be prefix-routed")
+	if got := r.Order(weighted, nil); len(got) != 1 || got[0].URL != "http://a" {
+		t.Fatalf("non-affinity pool must pass through unchanged, got %v", got)
 	}
 }

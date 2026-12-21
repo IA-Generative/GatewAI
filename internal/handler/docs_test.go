@@ -20,12 +20,6 @@ func specPaths(t *testing.T, spec []byte) map[string]any {
 	return paths
 }
 
-func opField(paths map[string]any, path, method, field string) any {
-	item, _ := paths[path].(map[string]any)
-	op, _ := item[method].(map[string]any)
-	return op[field]
-}
-
 // syncPathItems isn't currently wired into GenerateSpec's output (sync
 // endpoints are documented per-model via the swagger overlay instead), so
 // these exercise the helper directly rather than through the full spec.

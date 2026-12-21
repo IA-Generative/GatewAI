@@ -72,7 +72,7 @@ type Def struct {
 	PriorityReservedSync int
 
 	// Sync / OpenAI-compatible mode (optional).
-	InferenceURL     string    // primary backend URL (derived from Backends; kept for compatibility)
+	InferenceURL     string    // primary backend URL — used by realtime WS dialing and GET /v1/models; also the resolved URL for KServe predictor services
 	Backends         []Backend // ordered list of backends; always non-empty when InferenceURL != ""
 	PoolName         string    // name of the backend_pools entry Backends was resolved from; empty when Backends came from inline config
 	RoutingLogic     string
