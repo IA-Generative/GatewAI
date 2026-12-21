@@ -18,6 +18,14 @@ Versioning: each component is versioned independently — see tag conventions be
 
 ### [Unreleased]
 
+### [v0.28.3] — 2026-12-21
+
+Gateway `v0.28.3` · Relay `v0.14.0` · Chart `0.28.3`.
+
+#### Added
+
+- **Prefix-affinity backend-pool routing (`routing_logic: prefix_affinity`).** Opt-in per `backend_pools` entry: requests sharing a prompt prefix are routed to the same backend pod (rendezvous/HRW hashing) so vLLM's `--enable-prefix-caching` KV cache is reused instead of being scattered across pods by kube-proxy. Pods are discovered from the member Service's EndpointSlices via the in-cluster service-account token (no client-go dependency); the resolver degrades to weighted selection off-cluster or when a pool has fewer than 2 pods. Power-of-two load relief (`prefix_affinity.spread`) offsets hot-prefix imbalance. Prefix key modes: `system_plus_first_user` (default) or `first_n_tokens` (`prefix_affinity.depth`). Helm `rbac.endpointSliceDiscovery` adds the per-namespace Role/RoleBinding granting `endpointslices` get/list/watch.
+
 ### [v0.28.2] — 2026-11-19
 
 Gateway `v0.28.2` · Relay `v0.14.0` · Chart `0.28.2`.
