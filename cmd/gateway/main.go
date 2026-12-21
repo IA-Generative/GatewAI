@@ -27,6 +27,7 @@ import (
 	"gatewai/gateway/internal/concurrency"
 	"gatewai/gateway/internal/config"
 	"gatewai/gateway/internal/consumer"
+	"gatewai/gateway/internal/discovery"
 	"gatewai/gateway/internal/guardrails"
 	"gatewai/gateway/internal/handler"
 	"gatewai/gateway/internal/health"
@@ -84,6 +85,19 @@ func buildPoolLimits(pools map[string]config.BackendPoolConfig) map[string]confi
 		}
 	}
 	return m
+}
+
+func prefixAffinityMemberURLs(pools map[string]config.BackendPoolConfig) []string {
+	var urls []string
+	for _, pool := range pools {
+		if pool.RoutingLogic != "prefix_affinity" {
+			continue
+		}
+		for _, m := range pool.Members {
+			urls = append(urls, m.URL)
+		}
+	}
+	return urls
 }
 
 // buildPoolMemberLimits derives a pool name → member URL → RateLimitConfig
@@ -466,6 +480,16 @@ func main() {
 			"failure_threshold", cfg.CircuitBreaker.FailureThreshold, "cooldown", cfg.CircuitBreaker.Cooldown)
 	}
 
+	// Created once; new prefix_affinity pools/members need a restart.
+	var affinityRouter *service.AffinityRouter
+	if urls := prefixAffinityMemberURLs(cfg.BackendPools); len(urls) > 0 {
+		resolver := discovery.NewEndpointSliceResolver(urls, 0)
+		resolver.Start(context.Background())
+		affinityRouter = service.NewAffinityRouter(resolver, service.NewInFlightTracker())
+		slog.Info("prefix-affinity routing enabled",
+			"member_services", len(urls), "discovery_active", resolver.Enabled())
+	}
+
 	var llmHandler *llmproxy.Handler
 	llmHandler = llmproxy.New(responseCache, providerRegistry, llmHTTPClient,
 		cfg.Server.UserTypeHeader, consumerTracker,
@@ -476,6 +500,7 @@ func main() {
 	}
 	llmHandler.WithLangfuse(cfg.Otel.Enabled && cfg.Otel.Traces.Enabled && cfg.Otel.Traces.Langfuse.Enabled)
 	llmHandler.WithCircuitBreaker(breaker)
+	llmHandler.WithRouter(affinityRouter)
 	llmHandler.WithPoolSemaphore(concurrency.NewPoolSemaphore(cfg.BackendPools, redisClient.Raw())).
 		WithPoolLimiter(poolChecker(limiter)).
 		WithPriorityHeader(cfg.Server.PriorityHeader)
@@ -574,6 +599,10 @@ func main() {
 		}
 		llmHandler.WithLangfuse(newCfg.Otel.Enabled && newCfg.Otel.Traces.Enabled && newCfg.Otel.Traces.Langfuse.Enabled)
 		llmHandler.WithCircuitBreaker(breaker) // reuse the same breaker (state persists across reloads)
+		llmHandler.WithRouter(affinityRouter)
+		if affinityRouter == nil && len(prefixAffinityMemberURLs(newCfg.BackendPools)) > 0 {
+			slog.Warn("prefix_affinity pool present but prefix-affinity routing was not enabled at startup; restart the gateway")
+		}
 		llmHandler.WithPoolSemaphore(concurrency.NewPoolSemaphore(newCfg.BackendPools, redisClient.Raw())).
 			WithPoolLimiter(poolChecker(limiter)).
 			WithPriorityHeader(newCfg.Server.PriorityHeader)
