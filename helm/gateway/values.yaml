@@ -7,6 +7,13 @@ image:
 
 imagePullSecrets: []
 
+rbac:
+  # Read EndpointSlices for routing_logic: prefix_affinity pools.
+  endpointSliceDiscovery:
+    enabled: false
+    namespaces: []          # model namespaces; empty = release namespace
+    serviceAccountName: ""  # empty = "default"
+
 service:
   type: ClusterIP
   port: 80

@@ -60,6 +60,26 @@ type Handler struct {
 	poolLimiter     ratelimit.PoolChecker       // nil = backend_pools rate limiting disabled
 	poolSemaphore   *concurrency.ModelSemaphore // nil = backend_pools concurrency limiting disabled
 	priorityHeader  string                      // HTTP header that grants access to a pool's reserved concurrency slice
+	router          *service.AffinityRouter
+}
+
+func (h *Handler) WithRouter(ar *service.AffinityRouter) *Handler {
+	h.router = ar
+	return h
+}
+
+func (h *Handler) orderBackends(def *service.Def, body []byte) []service.Backend {
+	if h.router == nil {
+		return service.OrderedBackends(def.Backends)
+	}
+	return h.router.Order(def, body)
+}
+
+func (h *Handler) acquireLoad(url string) func() {
+	if h.router == nil {
+		return func() {}
+	}
+	return h.router.Acquire(url)
 }
 
 // WithPoolLimiter attaches the backend_pools rate limiter. nil disables it.
@@ -278,11 +298,14 @@ func (h *Handler) ServeJSON(w http.ResponseWriter, r *http.Request, def *service
 	// Model rewrite happens per-backend: backend.Model overrides def.BackendModel.
 	// Cache key is derived from the alias (def.Model) above, before any rewrite,
 	// so cache hits are keyed on the alias regardless of backend model name.
-	backends := service.OrderedBackends(def.Backends)
+	backends := h.orderBackends(def, body)
 	var resp *http.Response
 	var respBody []byte
 	var lastBackendErr string
 	var winningBackendModel, winningBackendURL string
+	trackLoad := def.RoutingLogic == "prefix_affinity"
+	releaseLoad := func() {}
+	defer func() { releaseLoad() }()
 	tried := 0
 	for i, backend := range backends {
 		if h.breaker != nil && !h.breaker.Allow(backend.URL) {
@@ -290,6 +313,7 @@ func (h *Handler) ServeJSON(w http.ResponseWriter, r *http.Request, def *service
 			continue
 		}
 		if def.PoolName != "" && h.poolLimiter != nil {
+			// under prefix_affinity the member sub-key is the pod URL
 			res, err := h.poolLimiter.CheckBackendPool(r.Context(), def.PoolName, backend.URL)
 			if err != nil {
 				slog.WarnContext(r.Context(), "backend pool rate limit check error", "pool", def.PoolName, "error", err)
@@ -321,9 +345,14 @@ func (h *Handler) ServeJSON(w http.ResponseWriter, r *http.Request, def *service
 		for k, v := range backend.Headers {
 			upstreamReq.Header.Set(k, v)
 		}
+		rel := func() {}
+		if trackLoad {
+			rel = h.acquireLoad(backend.URL)
+		}
 		var doErr error
 		resp, doErr = h.httpClient.Do(upstreamReq)
 		if doErr != nil {
+			rel()
 			slog.WarnContext(r.Context(), "llm backend error, trying next",
 				"backend_index", i, "url", backend.URL, "error", doErr)
 			metrics.LLMRequestsTotal.WithLabelValues(def.Type, def.Model, effectiveModel, def.Provider, userType, "502", "false").Inc()
@@ -335,6 +364,7 @@ func (h *Handler) ServeJSON(w http.ResponseWriter, r *http.Request, def *service
 			continue
 		}
 		if resp.StatusCode >= 500 {
+			rel()
 			slog.WarnContext(r.Context(), "llm backend returned 5xx, trying next",
 				"backend_index", i, "url", backend.URL, "status", resp.StatusCode)
 			metrics.LLMRequestsTotal.WithLabelValues(def.Type, def.Model, effectiveModel, def.Provider, userType,
@@ -351,6 +381,7 @@ func (h *Handler) ServeJSON(w http.ResponseWriter, r *http.Request, def *service
 		if h.breaker != nil {
 			h.breaker.RecordSuccess(def.Model, backend.URL)
 		}
+		releaseLoad = rel
 		winningBackendModel = effectiveModel
 		winningBackendURL = backend.URL
 		break // success or 4xx — do not retry
@@ -632,10 +663,13 @@ func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, def *servi
 		defer h.poolSemaphore.Release(def.PoolName, usedReserved)
 	}
 
-	backends := service.OrderedBackends(def.Backends)
+	backends := h.orderBackends(def, forwardBody)
 	var resp *http.Response
 	var lastErr string
 	var winningBackendModel, winningBackendURL string
+	trackLoad := def.RoutingLogic == "prefix_affinity"
+	releaseLoad := func() {}
+	defer func() { releaseLoad() }()
 	tried := 0
 	for i, backend := range backends {
 		if h.breaker != nil && !h.breaker.Allow(backend.URL) {
@@ -643,6 +677,7 @@ func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, def *servi
 			continue
 		}
 		if def.PoolName != "" && h.poolLimiter != nil {
+			// under prefix_affinity the member sub-key is the pod URL
 			res, err := h.poolLimiter.CheckBackendPool(r.Context(), def.PoolName, backend.URL)
 			if err != nil {
 				slog.WarnContext(r.Context(), "backend pool rate limit check error", "pool", def.PoolName, "error", err)
@@ -674,9 +709,14 @@ func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, def *servi
 		for k, v := range backend.Headers {
 			upstreamReq.Header.Set(k, v)
 		}
+		rel := func() {}
+		if trackLoad {
+			rel = h.acquireLoad(backend.URL)
+		}
 		var doErr error
 		resp, doErr = h.httpClient.Do(upstreamReq)
 		if doErr != nil {
+			rel()
 			slog.WarnContext(r.Context(), "llm stream backend error, trying next",
 				"backend_index", i, "url", backend.URL, "error", doErr)
 			metrics.LLMRequestsTotal.WithLabelValues(def.Type, def.Model, effectiveModel, def.Provider, userType, "502", "true").Inc()
@@ -688,6 +728,7 @@ func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, def *servi
 			continue
 		}
 		if resp.StatusCode >= 500 {
+			rel()
 			slog.WarnContext(r.Context(), "llm stream backend returned 5xx, trying next",
 				"backend_index", i, "url", backend.URL, "status", resp.StatusCode)
 			metrics.LLMRequestsTotal.WithLabelValues(def.Type, def.Model, effectiveModel, def.Provider, userType,
@@ -704,6 +745,7 @@ func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, def *servi
 		if h.breaker != nil {
 			h.breaker.RecordSuccess(def.Model, backend.URL)
 		}
+		releaseLoad = rel
 		winningBackendModel = effectiveModel
 		winningBackendURL = backend.URL
 		break

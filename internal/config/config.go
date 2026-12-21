@@ -476,6 +476,18 @@ type BackendPoolConfig struct {
 	// exclusively for requests carrying server.priority_header, mirroring
 	// services[].priority_reserved_sync. 0 (default) = no reservation.
 	PriorityReservedConcurrent int `yaml:"priority_reserved_concurrent"`
+	// "" / "weighted" (default) or "prefix_affinity" (needs vLLM --enable-prefix-caching).
+	RoutingLogic   string                `yaml:"routing_logic"`
+	PrefixAffinity *PrefixAffinityConfig `yaml:"prefix_affinity"`
+}
+
+type PrefixAffinityConfig struct {
+	// "" / "system_plus_first_user" or "first_n_tokens".
+	Key string `yaml:"key"`
+	// Character budget for first_n_tokens; 0 = 512.
+	Depth int `yaml:"depth"`
+	// Top-ranked pods considered for load relief; 0 = 2, 1 = strict affinity.
+	Spread int `yaml:"spread"`
 }
 
 // ServiceConfig declares a single inference service type.
@@ -989,6 +1001,27 @@ func (c *Config) validate() error {
 		}
 		if err := validatePoolRateLimit(pool.RateLimit); err != nil {
 			return fmt.Errorf("backend_pools[%s].rate_limit: %w", name, err)
+		}
+		switch pool.RoutingLogic {
+		case "", "weighted", "prefix_affinity":
+		default:
+			return fmt.Errorf("backend_pools[%s].routing_logic %q is invalid (valid: weighted, prefix_affinity)", name, pool.RoutingLogic)
+		}
+		if pool.PrefixAffinity != nil {
+			if pool.RoutingLogic != "prefix_affinity" {
+				return fmt.Errorf("backend_pools[%s]: prefix_affinity block requires routing_logic: prefix_affinity", name)
+			}
+			switch pool.PrefixAffinity.Key {
+			case "", "system_plus_first_user", "first_n_tokens":
+			default:
+				return fmt.Errorf("backend_pools[%s].prefix_affinity.key %q is invalid (valid: system_plus_first_user, first_n_tokens)", name, pool.PrefixAffinity.Key)
+			}
+			if pool.PrefixAffinity.Depth < 0 {
+				return fmt.Errorf("backend_pools[%s].prefix_affinity.depth must be >= 0", name)
+			}
+			if pool.PrefixAffinity.Spread < 0 {
+				return fmt.Errorf("backend_pools[%s].prefix_affinity.spread must be >= 0", name)
+			}
 		}
 	}
 	validProviders := map[string]bool{"openai": true, "anthropic": true, "ollama": true, "passthrough": true}

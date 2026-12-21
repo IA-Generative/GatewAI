@@ -72,9 +72,11 @@ type Def struct {
 	PriorityReservedSync int
 
 	// Sync / OpenAI-compatible mode (optional).
-	InferenceURL     string              // primary backend URL (derived from Backends; kept for compatibility)
-	Backends         []Backend           // ordered list of backends; always non-empty when InferenceURL != ""
-	PoolName         string              // name of the backend_pools entry Backends was resolved from; empty when Backends came from inline config
+	InferenceURL     string    // primary backend URL (derived from Backends; kept for compatibility)
+	Backends         []Backend // ordered list of backends; always non-empty when InferenceURL != ""
+	PoolName         string    // name of the backend_pools entry Backends was resolved from; empty when Backends came from inline config
+	RoutingLogic     string
+	PrefixAffinity   *config.PrefixAffinityConfig
 	Operations       map[string][]string // operation name → URL paths (all indexed; first used for async)
 	InferenceHeaders map[string]string   // headers injected on every sync-direct proxy request to the backend
 	Provider         string
@@ -496,7 +498,7 @@ func NewRegistry(cfgs []config.ServiceConfig, opts ...RegistryOption) *Registry 
 		for _, ext := range cfg.AcceptedExts {
 			exts[strings.ToLower(ext)] = struct{}{}
 		}
-		backends, poolName := resolveBackends(cfg, ro.pools)
+		backends, poolName, routingLogic, prefixAffinity := resolveBackends(cfg, ro.pools)
 		primaryURL := cfg.InferenceURL
 		for _, b := range backends {
 			if b.Weight > 0 {
@@ -518,6 +520,8 @@ func NewRegistry(cfgs []config.ServiceConfig, opts ...RegistryOption) *Registry 
 			InferenceURL:         primaryURL,
 			Backends:             backends,
 			PoolName:             poolName,
+			RoutingLogic:         routingLogic,
+			PrefixAffinity:       prefixAffinity,
 			Operations:           cfg.Operations,
 			InferenceHeaders:     cfg.InferenceHeaders,
 			Provider:             cfg.Provider,
@@ -610,14 +614,14 @@ func normalizeBackends(cfgBackends []config.BackendConfig, legacyURL string) []B
 // existing pool — so an unresolvable reference here (nil pools map, e.g. in
 // tests that build a Registry without WithBackendPools) degrades to no
 // backends rather than panicking.
-func resolveBackends(cfg config.ServiceConfig, pools map[string]config.BackendPoolConfig) (backends []Backend, poolName string) {
+func resolveBackends(cfg config.ServiceConfig, pools map[string]config.BackendPoolConfig) (backends []Backend, poolName, routingLogic string, prefixAffinity *config.PrefixAffinityConfig) {
 	if len(cfg.Backends) > 0 {
-		return normalizeBackends(cfg.Backends, cfg.InferenceURL), ""
+		return normalizeBackends(cfg.Backends, cfg.InferenceURL), "", "", nil
 	}
 	if cfg.BackendPool != "" {
 		pool, ok := pools[cfg.BackendPool]
 		if !ok {
-			return nil, ""
+			return nil, "", "", nil
 		}
 		out := make([]Backend, len(pool.Members))
 		for i, m := range pool.Members {
@@ -628,9 +632,9 @@ func resolveBackends(cfg config.ServiceConfig, pools map[string]config.BackendPo
 				Model:   m.Model,
 			}
 		}
-		return out, cfg.BackendPool
+		return out, cfg.BackendPool, pool.RoutingLogic, pool.PrefixAffinity
 	}
-	return normalizeBackends(nil, cfg.InferenceURL), ""
+	return normalizeBackends(nil, cfg.InferenceURL), "", "", nil
 }
 
 // mergeHeaders combines pool-level and member-level headers, with member
