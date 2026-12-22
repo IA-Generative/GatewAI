@@ -234,6 +234,7 @@ func buildRouter(
 	relayCompleteHandler *handler.RelayCompleteHandler,
 ) *chi.Mux {
 	jobHandler := handler.NewJobHandler(reg, s3Client, redisClient, cfg.Server.PriorityHeader, cfg.Server.ConsumerHeader, rl, cfg.Lifecycle).
+		WithPriorityMatch(cfg.Server.PriorityMatch).
 		WithIdempotencyTTL(cfg.Jobs.IdempotencyTTLDuration())
 	if limiter != nil {
 		jobHandler.WithConcurrentLimiter(limiter, cfg.Server.UserTypeHeader)
@@ -297,6 +298,7 @@ func buildRouter(
 			WithPoolSemaphore(concurrency.NewPoolSemaphore(cfg.BackendPools, redisClient.Raw())).
 			WithPoolLimiter(poolChecker(limiter)).
 			WithPriorityHeader(cfg.Server.PriorityHeader).
+			WithPriorityMatch(cfg.Server.PriorityMatch).
 			WithMaxBodyMB(cfg.Server.MaxBodyMB).
 			WithCircuitBreaker(modelHealth)
 		if limiter != nil {
@@ -549,7 +551,8 @@ func main() {
 	llmHandler.WithLoadShedder(loadShedder.Load())
 	llmHandler.WithPoolSemaphore(concurrency.NewPoolSemaphore(cfg.BackendPools, redisClient.Raw())).
 		WithPoolLimiter(poolChecker(limiter)).
-		WithPriorityHeader(cfg.Server.PriorityHeader)
+		WithPriorityHeader(cfg.Server.PriorityHeader).
+		WithPriorityMatch(cfg.Server.PriorityMatch)
 
 	// ── Authenticator ────────────────────────────────────────────────────────
 	// Build once; reused across reloads. The JWKS refresh goroutine is started
@@ -658,7 +661,8 @@ func main() {
 		}
 		llmHandler.WithPoolSemaphore(concurrency.NewPoolSemaphore(newCfg.BackendPools, redisClient.Raw())).
 			WithPoolLimiter(poolChecker(limiter)).
-			WithPriorityHeader(newCfg.Server.PriorityHeader)
+			WithPriorityHeader(newCfg.Server.PriorityHeader).
+			WithPriorityMatch(newCfg.Server.PriorityMatch)
 
 		// Reuse the existing authenticator. Auth config changes require a restart.
 		var newAuthzEngine *authz.Engine

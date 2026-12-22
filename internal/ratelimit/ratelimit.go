@@ -360,6 +360,28 @@ func (l *Limiter) resolveFromMap(r *http.Request, key string, limitsMap map[stri
 	return consumer, userType, config.RateLimitConfig{}
 }
 
+// resolveModel resolves the per-model token budget: the first rate_limit_rules
+// entry that matches the caller and has an entry in the model's token_limits
+// (bucket = rule name), else the legacy user_type resolution. The rule's
+// service_types is not consulted: the model entry is itself the opt-in.
+func (l *Limiter) resolveModel(r *http.Request, model string) (consumer, bucket string, cfg config.RateLimitConfig) {
+	consumer, bucket, cfg = l.resolveFromMap(r, model, l.modelLimits)
+	entries := l.modelLimits[model]
+	if len(l.rules) == 0 || len(entries) == 0 {
+		return consumer, bucket, cfg
+	}
+	p, _ := auth.FromContext(r.Context())
+	if p == nil {
+		return consumer, bucket, cfg
+	}
+	for _, rule := range l.rules {
+		if c, ok := entries[rule.Name]; ok && authz.Matches(p, rule.Match) {
+			return consumer, rule.Name, c
+		}
+	}
+	return consumer, bucket, cfg
+}
+
 // resolveIdentity returns the consumer ID, matched userType key, and the
 // RateLimitConfig entry for serviceType. Falls back to "*" when the request's
 // user-type header is absent or has no explicit entry.
@@ -674,7 +696,7 @@ func (l *Limiter) CheckTokens(ctx context.Context, r *http.Request, serviceType 
 // given model in the current window. No-op (allowed) when no model limits are
 // configured. Fail-open on Redis errors.
 func (l *Limiter) CheckModelTokens(ctx context.Context, r *http.Request, model, budgetKey string) (CheckResult, error) {
-	consumer, userType, cfg := l.resolveFromMap(r, model, l.modelLimits)
+	consumer, userType, cfg := l.resolveModel(r, model)
 	if cfg.TokenRate == 0 {
 		return CheckResult{Allowed: true}, nil
 	}
@@ -782,7 +804,7 @@ func (l *Limiter) AddModelTokens(ctx context.Context, r *http.Request, model, bu
 	if total == 0 {
 		return nil
 	}
-	consumer, userType, cfg := l.resolveFromMap(r, model, l.modelLimits)
+	consumer, userType, cfg := l.resolveModel(r, model)
 	if cfg.TokenRate == 0 {
 		return nil
 	}

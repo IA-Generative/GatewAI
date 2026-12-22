@@ -43,7 +43,7 @@ Leave empty in deployments without upstream authentication — no behaviour chan
 
 When set and a request carries this header, the job is inserted at the **head** of the Redis queue (`LPUSH relay:<model>:pending`) instead of the tail (`RPUSH`). The relay always pops from the head (`BLMOVE LEFT RIGHT`), so priority jobs are picked up first by the next available pod.
 
-Leave empty to disable priority routing.
+Leave empty to disable priority routing. To grant priority by identity instead of a header, see [`priority_match`](./priority-routing#identity-based-priority-priority_match).
 
 ### `user_type_header`
 

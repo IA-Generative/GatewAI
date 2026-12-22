@@ -1896,3 +1896,48 @@ backend_pools:
 		})
 	}
 }
+
+func TestLoad_PriorityMatch_Validation(t *testing.T) {
+	const head = `
+s3:
+  endpoint: https://s3.example.com
+  region: us-east-1
+  bucket: my-bucket
+redis:
+  addr: "localhost:6379"
+services:
+  - type: llm
+    model: gpt-4o
+    inference_url: "http://llm.svc"
+`
+	tests := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{"unset, no auth", head, ""},
+		{"empty match, no auth", head + "server:\n  priority_match: {}\n", ""},
+		{"match with auth", head + "auth:\n  mode: proxy\nserver:\n  priority_match: { groups: [vip] }\n", ""},
+		{"match without auth", head + "server:\n  priority_match: { groups: [vip] }\n", "auth.mode"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := config.Load(writeConfig(t, tt.yaml))
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if tt.name == "match with auth" && cfg.Server.PriorityMatch.Groups[0] != "vip" {
+					t.Errorf("parsed wrong: %+v", cfg.Server.PriorityMatch)
+				}
+				if tt.name == "empty match, no auth" && !cfg.Server.PriorityMatch.IsEmpty() {
+					t.Error("empty match must stay empty")
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("got err %v, want substring %q", err, tt.wantErr)
+			}
+		})
+	}
+}
