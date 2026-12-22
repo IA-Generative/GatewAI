@@ -1764,6 +1764,57 @@ func TestLoad_Validate_BudgetGroup_CollidesWithModelName(t *testing.T) {
 	}
 }
 
+func TestLoad_RateLimitRules_Validation(t *testing.T) {
+	const head = `
+s3:
+  endpoint: https://s3.example.com
+  region: us-east-1
+  bucket: my-bucket
+redis:
+  addr: "localhost:6379"
+auth:
+  mode: proxy
+services:
+  - type: llm
+    model: gpt-4o
+    inference_url: "http://llm.svc"
+rate_limit_rules:
+`
+	tests := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{"valid", head + "  - { name: premium, match: { groups: [premium] }, service_types: [llm], limit: { rate: 100, period: 1m, max_concurrent: 2, processing_time: 60, processing_period: 1h, token_rate: 5, token_period: 1h } }\n", ""},
+		{"empty name", head + "  - { name: '', match: { groups: [g] }, limit: { rate: 1, period: 1m } }\n", "name must not be empty"},
+		{"duplicate name", head + "  - { name: a, match: { groups: [g] }, limit: { rate: 1, period: 1m } }\n  - { name: a, match: { groups: [h] }, limit: { rate: 1, period: 1m } }\n", "duplicate"},
+		{"empty match", head + "  - { name: a, match: {}, limit: { rate: 1, period: 1m } }\n", "match must not be empty"},
+		{"omitted match", head + "  - { name: a, limit: { rate: 1, period: 1m } }\n", "match must not be empty"},
+		{"token_rate without period", head + "  - { name: a, match: { groups: [g] }, limit: { token_rate: 5 } }\n", "token_rate requires token_period"},
+		{"processing_time without period", head + "  - { name: a, match: { groups: [g] }, limit: { processing_time: 5 } }\n", "processing_time requires processing_period"},
+		{"rate without period", head + "  - { name: a, match: { groups: [g] }, limit: { rate: 5 } }\n", "rate requires period"},
+		{"negative", head + "  - { name: a, match: { groups: [g] }, limit: { max_concurrent: -1 } }\n", ">= 0"},
+		{"requires auth mode", strings.Replace(head, "auth:\n  mode: proxy\n", "", 1) + "  - { name: a, match: { groups: [g] }, limit: { rate: 1, period: 1m } }\n", "auth.mode"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := config.Load(writeConfig(t, tt.yaml))
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if len(cfg.RateLimitRules) != 1 || cfg.RateLimitRules[0].Limit.MaxConcurrent != 2 || cfg.RateLimitRules[0].ServiceTypes[0] != "llm" {
+					t.Errorf("parsed wrong: %+v", cfg.RateLimitRules)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("got err %v, want substring %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestLoad_LoadShedding_Validation(t *testing.T) {
 	const head = `
 s3:

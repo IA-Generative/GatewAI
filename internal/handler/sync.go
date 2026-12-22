@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -869,7 +870,8 @@ func (h *SyncHandler) proxyToInference(w http.ResponseWriter, r *http.Request, d
 					}
 					if consumer != "" {
 						if h.processingLimiter != nil {
-							if err := h.processingLimiter.AddProcessingTime(r.Context(), consumer, userType, def.Type, pt); err != nil {
+							bucket := cmp.Or(rateBucket(h.processingLimiter, r, def.Type), userType)
+							if err := h.processingLimiter.AddProcessingTime(r.Context(), consumer, bucket, def.Type, pt); err != nil {
 								slog.ErrorContext(r.Context(), "failed to add processing time", "error", err)
 							}
 						}

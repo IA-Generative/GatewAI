@@ -43,8 +43,8 @@ All metrics use the `gatewai_` prefix (gateway) or `gatewai_relay_` prefix (rela
 | `gatewai_ratelimit_errors_total` | counter | `service_type` | Redis errors during rate-limit checks (requests allowed on error) |
 | `gatewai_token_ratelimit_checked_total` | counter | `service_type`, `user_type`, `result` | Token budget checks (`result`: `allowed`\|`rejected`) |
 | `gatewai_token_ratelimit_errors_total` | counter | `service_type` | Redis errors during token budget checks |
-| `gatewai_concurrent_job_checks_total` | counter | `service_type`, `user_type`, `result` | Concurrent job limit checks |
-| `gatewai_processingtime_checks_total` | counter | `service_type`, `user_type`, `result` | Processing time budget checks |
+| `gatewai_concurrent_job_checks_total` | counter | `service_type`, `user_type`, `result` | Concurrent job limit checks (`user_type` is the matched `rate_limit_rules` name, or `policy` for a policy rule's `max_concurrent` gate) |
+| `gatewai_processingtime_checks_total` | counter | `service_type`, `user_type`, `result` | Processing time budget checks (`user_type` as above; `policy` for a policy rule's `processing_time` gate) |
 | `gatewai_quota_resets_total` | counter | `service_type` | Per-consumer quota resets performed via the admin quota-reset endpoint |
 
 ### LLM proxy

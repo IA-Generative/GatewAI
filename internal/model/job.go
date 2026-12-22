@@ -1,6 +1,10 @@
 package model
 
-import "time"
+import (
+	"time"
+
+	"gatewai/gateway/internal/config"
+)
 
 type JobStatus string
 
@@ -37,8 +41,14 @@ type Job struct {
 	// UserType is the value of server.user_type_header at submission time ("*" when absent).
 	// Persisted so the consumer can call DecrConcurrent/AddProcessingTime without the original request.
 	UserType string `json:"user_type,omitempty"`
-	Priority bool   `json:"priority,omitempty"` // true = inserted at head of relay queue (LPUSH)
-	Error    string `json:"error,omitempty"`
+	// RateBucket is the matched rate_limit_rules name at submission, so async
+	// completion debits the same bucket the checks used. Empty = UserType.
+	RateBucket string `json:"rate_bucket,omitempty"`
+	// PolicyLimits carries the matched policy rule's limits to async completion
+	// (processing-time accumulation has no request context there).
+	PolicyLimits *config.RateLimitConfig `json:"policy_limits,omitempty"`
+	Priority     bool                    `json:"priority,omitempty"` // true = inserted at head of relay queue (LPUSH)
+	Error        string                  `json:"error,omitempty"`
 	// ProcessingTime is the inference processing duration in seconds, extracted
 	// from the result JSON by the relay and written back into the job record.
 	ProcessingTime float64 `json:"processing_time,omitempty"`

@@ -200,3 +200,9 @@ func ResolveClass(p *auth.Principal, classes []config.LoadShedClass) *config.Loa
 	}
 	return nil
 }
+
+// Matches reports whether the principal satisfies m (same semantics as policy
+// rule matching), for callers that evaluate identity-scoped config outside authz.
+func Matches(p *auth.Principal, m config.PolicyMatch) bool {
+	return matchIdentity(p, m)
+}

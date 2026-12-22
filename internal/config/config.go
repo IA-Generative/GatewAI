@@ -28,8 +28,12 @@ type Config struct {
 	// or the specific type has no entry.
 	// Leave empty to disable rate limiting.
 	RateLimits map[string]map[string]RateLimitConfig `yaml:"rate_limits"`
-	Otel       telemetry.OtelConfig                  `yaml:"opentelemetry"`
-	Auth       AuthConfig                            `yaml:"auth"`
+	// RateLimitRules are ordered, identity-matched limits: the first rule that
+	// matches the authenticated principal (and service type) replaces the
+	// rate_limits user_type lookup. Requires auth.mode.
+	RateLimitRules []RateLimitRule      `yaml:"rate_limit_rules"`
+	Otel           telemetry.OtelConfig `yaml:"opentelemetry"`
+	Auth           AuthConfig           `yaml:"auth"`
 	// Policies configures identity-based access control. Nil means no enforcement.
 	Policies *PoliciesConfig `yaml:"policies"`
 	// BackendPools defines named, reusable groups of inference backends, keyed
@@ -370,6 +374,51 @@ type RateLimitConfig struct {
 	// service type within ProcessingPeriod. 0 = disabled.
 	ProcessingTime   int    `yaml:"processing_time"`
 	ProcessingPeriod string `yaml:"processing_period"` // e.g. "1h", "24h"
+}
+
+// RateLimitRule is an identity-matched RateLimitConfig. Name doubles as the
+// Redis bucket and the user_type metric label for traffic it governs.
+type RateLimitRule struct {
+	Name         string          `yaml:"name"`
+	Match        PolicyMatch     `yaml:"match"`
+	ServiceTypes []string        `yaml:"service_types"` // empty = all service types
+	Limit        RateLimitConfig `yaml:"limit"`
+}
+
+func validateRateLimitRules(rules []RateLimitRule, authMode string) error {
+	if len(rules) == 0 {
+		return nil
+	}
+	if authMode == "" {
+		return fmt.Errorf("rate_limit_rules requires auth.mode to be set: rules match on the authenticated identity")
+	}
+	seen := make(map[string]bool, len(rules))
+	for i, r := range rules {
+		if r.Name == "" {
+			return fmt.Errorf("rate_limit_rules[%d].name must not be empty", i)
+		}
+		if seen[r.Name] {
+			return fmt.Errorf("rate_limit_rules[%d]: duplicate name %q", i, r.Name)
+		}
+		seen[r.Name] = true
+		if m := r.Match; len(m.Groups)+len(m.Roles)+len(m.Scopes)+len(m.Consumers)+len(m.UserTypes) == 0 {
+			return fmt.Errorf("rate_limit_rules[%d] (%s): match must not be empty (it would also catch anonymous callers)", i, r.Name)
+		}
+		l := r.Limit
+		if l.Rate < 0 || l.TokenRate < 0 || l.MaxConcurrent < 0 || l.ProcessingTime < 0 {
+			return fmt.Errorf("rate_limit_rules[%d] (%s): limit values must be >= 0", i, r.Name)
+		}
+		if l.Rate > 0 && l.Period == "" {
+			return fmt.Errorf("rate_limit_rules[%d] (%s): rate requires period", i, r.Name)
+		}
+		if l.TokenRate > 0 && l.TokenPeriod == "" {
+			return fmt.Errorf("rate_limit_rules[%d] (%s): token_rate requires token_period", i, r.Name)
+		}
+		if l.ProcessingTime > 0 && l.ProcessingPeriod == "" {
+			return fmt.Errorf("rate_limit_rules[%d] (%s): processing_time requires processing_period", i, r.Name)
+		}
+	}
+	return nil
 }
 
 // MetricsConfig controls optional high-cardinality metric features.
@@ -1054,6 +1103,9 @@ func (c *Config) validate() error {
 				return fmt.Errorf("rate_limits[%s][%s]: processing_time requires processing_period", svcType, userType)
 			}
 		}
+	}
+	if err := validateRateLimitRules(c.RateLimitRules, c.Auth.Mode); err != nil {
+		return err
 	}
 	if err := validateLoadShedding("load_shedding", c.LoadShedding, c.Auth.Mode); err != nil {
 		return err

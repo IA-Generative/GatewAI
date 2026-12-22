@@ -326,10 +326,16 @@ func (h *JobHandler) Submit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var policyLimits *config.RateLimitConfig
 	if h.authz != nil {
 		p, _ := auth.FromContext(r.Context())
-		if h.authz.Allowed(p, def.Type, def.Model) {
+		decision := h.authz.Evaluate(p, def.Type, def.Model)
+		if decision.Allowed {
 			metrics.AuthzDecisionsTotal.WithLabelValues(def.Type, def.Model, "allow").Inc()
+			if decision.Limits != nil {
+				policyLimits = decision.Limits
+				r = r.WithContext(ratelimit.WithPolicyLimits(r.Context(), policyLimits))
+			}
 		} else {
 			consumer := ""
 			if p != nil {
@@ -530,6 +536,8 @@ func (h *JobHandler) Submit(w http.ResponseWriter, r *http.Request) {
 		CallbackURL:  callbackURL,
 		ConsumerName: consumerName,
 		UserType:     userType,
+		RateBucket:   rateBucket(h.concurrentLimiter, r, serviceType),
+		PolicyLimits: policyLimits,
 		Priority:     priority,
 		CreatedAt:    now,
 		UpdatedAt:    now,
@@ -1014,4 +1022,15 @@ func setRateLimitHeaders(w http.ResponseWriter, r ratelimit.CheckResult) {
 	w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(r.Remaining))
 	w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(time.Now().Add(r.ResetAfter).Unix(), 10))
 	ratelimit.WriteOpenAIHeaders(w, "requests", r) // OpenAI-compatible aliases
+}
+
+// rateBucket returns the rate_limit_rules name governing r, or "" when the
+// limiter has no matching rule (callers then keep the user_type bucket).
+func rateBucket(l any, r *http.Request, serviceType string) string {
+	if m, ok := l.(interface {
+		MatchedRule(*http.Request, string) string
+	}); ok {
+		return m.MatchedRule(r, serviceType)
+	}
+	return ""
 }

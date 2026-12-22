@@ -53,9 +53,13 @@ policies:
       limits: { rate: 60, period: 1m, token_rate: 100000, token_period: 24h }
 ```
 
-The budget is **per-member** (keyed by the caller's consumer): each user in the group gets their own budget of that size — the group/role selects the limit *values*. These limits apply on the sync LLM path and **coexist** with the global `rate_limits`/`token_limits` (a request must pass both). Anonymous callers (no resolved consumer) are skipped. Exceeding a limit returns `429`.
+The budget is **per-member** (keyed by the caller's consumer): each user in the group gets their own budget of that size — the group/role selects the limit *values*. These limits **coexist** with the global `rate_limits`/`token_limits` (a request must pass both). Anonymous callers (no resolved consumer) are skipped. Exceeding a limit returns `429`.
 
-> Per-group concurrent-job and processing-time limits, and enforcement on the async job path, are planned follow-ups.
+A rule's `limits` may also set `max_concurrent` (async jobs in flight per consumer and service type) and `processing_time`/`processing_period` (inference-seconds budget). These are enforced as **additional gates** alongside the service-level `rate_limits` ones (both must pass). Slots and budgets are tracked under their own policy-scoped Redis keys (`jcp:`, `ptrlp:`, and `trlp:` for `token_rate`), so they never share a counter with `rate_limits`. In `gatewai_concurrent_job_checks_total` and `gatewai_processingtime_checks_total`, policy-gate checks carry `user_type="policy"`.
+
+**Path coverage.** `token_rate`, `processing_time` and `max_concurrent` are enforced on both the sync LLM path and the async job path (`POST /jobs`). The `rate` quota is enforced on the sync path only — async request-rate is checked before the model (and thus the policy) is resolved, so use `rate_limits`/[identity-matched rules](./rate-limiting#identity-matched-rules) to cap async request rate.
+
+To tier plain `rate_limits` by group/role instead, see [identity-matched rules](./rate-limiting#identity-matched-rules).
 
 ## Observability
 

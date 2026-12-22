@@ -464,9 +464,10 @@ func main() {
 	poolMemberLimits := buildPoolMemberLimits(cfg.BackendPools)
 	// The limiter is also needed when policies carry per-group limits, since those
 	// are enforced through the same limiter (via request-context policy limits).
-	if len(cfg.RateLimits) > 0 || len(modelLimits) > 0 || cfg.Policies != nil || len(poolLimits) > 0 || len(poolMemberLimits) > 0 {
+	if len(cfg.RateLimits) > 0 || len(cfg.RateLimitRules) > 0 || len(modelLimits) > 0 || cfg.Policies != nil || len(poolLimits) > 0 || len(poolMemberLimits) > 0 {
 		limiter = ratelimit.New(redisClient.Client(), cfg.RateLimits, modelLimits, cfg.Server.ConsumerHeader, cfg.Server.UserTypeHeader)
 		limiter.SetPoolLimits(poolLimits, poolMemberLimits)
+		limiter.SetRules(cfg.RateLimitRules)
 		rl = limiter
 		slog.Info("rate limiting enabled", "services", len(cfg.RateLimits), "model_limits", len(modelLimits), "policies", cfg.Policies != nil)
 	}
@@ -620,9 +621,10 @@ func main() {
 		newModelLimits := buildModelLimits(newCfg.Services)
 		newPoolLimits := buildPoolLimits(newCfg.BackendPools)
 		newPoolMemberLimits := buildPoolMemberLimits(newCfg.BackendPools)
-		if len(newCfg.RateLimits) > 0 || len(newModelLimits) > 0 || newCfg.Policies != nil || len(newPoolLimits) > 0 || len(newPoolMemberLimits) > 0 {
+		if len(newCfg.RateLimits) > 0 || len(newCfg.RateLimitRules) > 0 || len(newModelLimits) > 0 || newCfg.Policies != nil || len(newPoolLimits) > 0 || len(newPoolMemberLimits) > 0 {
 			limiter = ratelimit.New(redisClient.Client(), newCfg.RateLimits, newModelLimits, newCfg.Server.ConsumerHeader, newCfg.Server.UserTypeHeader)
 			limiter.SetPoolLimits(newPoolLimits, newPoolMemberLimits)
+			limiter.SetRules(newCfg.RateLimitRules)
 			rl = limiter
 		} else {
 			limiter = nil
