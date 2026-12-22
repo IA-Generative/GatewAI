@@ -1398,3 +1398,75 @@ func TestCheckProcessingTime_PolicyLimit(t *testing.T) {
 		t.Fatal("anonymous must not accumulate policy budget")
 	}
 }
+
+func TestModelTokens_RuleBucketsAndLegacyFallback(t *testing.T) {
+	model := map[string]map[string]config.RateLimitConfig{"gpt-4o": {
+		"premium": {TokenRate: 1000, TokenPeriod: "1h"},
+		"user":    {TokenRate: 50, TokenPeriod: "1h"},
+		"*":       {TokenRate: 10, TokenPeriod: "1h"},
+	}}
+	l, mr := newLimiterWithModelLimits(t, nil, model, "X-Consumer", "X-User-Type")
+	l.SetRules([]config.RateLimitRule{
+		{Name: "premium", Match: config.PolicyMatch{Groups: []string{"premium"}}, Limit: config.RateLimitConfig{Rate: 1, Period: "1m"}},
+		{Name: "unlisted", Match: config.PolicyMatch{Groups: []string{"staff"}}, Limit: config.RateLimitConfig{Rate: 1, Period: "1m"}},
+	})
+	ctx := context.Background()
+
+	tests := []struct {
+		name    string
+		req     func() *http.Request
+		wantKey string
+		wantLim int
+	}{
+		{"group match, no user_type", func() *http.Request { return principalReq("a", "premium") }, "trl:a:model:gpt-4o:premium", 1000},
+		{"rule without model entry falls back to *", func() *http.Request { return principalReq("b", "staff") }, "trl:b:model:gpt-4o:*", 10},
+		{"no match, legacy user_type header", func() *http.Request {
+			r := principalReq("c", "other")
+			r.Header.Set("X-User-Type", "user")
+			return r
+		}, "trl:c:model:gpt-4o:user", 50},
+		{"no principal, legacy", func() *http.Request {
+			r := httptest.NewRequest(http.MethodPost, "/", nil)
+			r.Header.Set("X-Consumer", "d")
+			return r
+		}, "trl:d:model:gpt-4o:*", 10},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := tt.req()
+			res, err := l.CheckModelTokens(ctx, req, "gpt-4o", "")
+			if err != nil || !res.Allowed || res.Limit != tt.wantLim {
+				t.Fatalf("res=%+v err=%v, want limit %d", res, err, tt.wantLim)
+			}
+			if err := l.AddModelTokens(ctx, req, "gpt-4o", "", 5); err != nil {
+				t.Fatal(err)
+			}
+			// Check and accumulate must hit the same bucket.
+			if v, err := mr.Get(tt.wantKey); err != nil || v != "5" {
+				t.Errorf("key %s = %q err=%v; keys=%v", tt.wantKey, v, err, mr.Keys())
+			}
+		})
+	}
+}
+
+func TestModelTokens_RuleBudgetExhausted_SharedBudgetGroup(t *testing.T) {
+	model := map[string]map[string]config.RateLimitConfig{
+		"code":     {"premium": {TokenRate: 100, TokenPeriod: "1h"}},
+		"code-1.0": {"premium": {TokenRate: 100, TokenPeriod: "1h"}},
+	}
+	l, mr := newLimiterWithModelLimits(t, nil, model, "X-Consumer", "X-User-Type")
+	l.SetRules([]config.RateLimitRule{{Name: "premium", Match: config.PolicyMatch{Groups: []string{"premium"}}}})
+	ctx := context.Background()
+	req := principalReq("a", "premium")
+
+	_ = l.AddModelTokens(ctx, req, "code", "qwen", 100)
+	if res, _ := l.CheckModelTokens(ctx, req, "code-1.0", "qwen"); res.Allowed {
+		t.Fatal("shared budget group must be exhausted across aliases")
+	}
+	if !mr.Exists("trl:a:model:qwen:premium") {
+		t.Errorf("keys=%v", mr.Keys())
+	}
+	if res, _ := l.CheckModelTokens(ctx, principalReq("b", "premium"), "code", "qwen"); !res.Allowed {
+		t.Fatal("budget is per consumer")
+	}
+}

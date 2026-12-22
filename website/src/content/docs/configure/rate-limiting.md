@@ -144,6 +144,27 @@ services:
 
 Multiple models can have independent token budgets even if they share the same `type`.
 
+### Targeting by identity (`rate_limit_rules`)
+
+Keys under `token_limits` are matched against the caller in this order:
+
+1. The first [`rate_limit_rules`](#identity-matched-rules) entry (in rule order) that matches the caller **and whose name is a key** of this model's `token_limits`.
+2. Otherwise the legacy `user_type` header value, then `"*"`.
+
+```yaml
+rate_limit_rules:
+  - { name: premium, match: { groups: [premium] }, limit: { rate: 100, period: 1m } }
+
+services:
+  - type: llm
+    model: gpt-4o
+    token_limits:
+      premium: { token_rate: 1000000, token_period: 24h }   # rule name
+      "*":     { token_rate: 50000,   token_period: 24h }
+```
+
+This works under both `proxy` and `oauth2` modes (no `user_type` needed). The matched rule name replaces the user type in the counter key (`trl:{consumer}:model:{budget_key}:{rule_name}`) and in the `user_type` metric label. A rule's `service_types` is not consulted here — a `token_limits` entry is itself the opt-in. A rule name that equals a user-type value is ambiguous; use distinct names. Existing `token_limits` keyed by user type are unchanged when no rule matches.
+
 ### Sharing a budget across aliases (`budget_group`)
 
 By default each model's token budget is counted separately (keyed by the model name). When several aliases map to one physical backend — e.g. a floating `code`, a pinned `code-1.0`, and a `code-completion` all on one pool — give them the same `budget_group` so a consumer's token budget is counted **once** across all of them, instead of once per alias:

@@ -23,6 +23,7 @@ import (
 	"gatewai/gateway/internal/auth"
 	"gatewai/gateway/internal/authz"
 	"gatewai/gateway/internal/concurrency"
+	"gatewai/gateway/internal/config"
 	"gatewai/gateway/internal/guardrails"
 	"gatewai/gateway/internal/llmproxy"
 	"gatewai/gateway/internal/metrics"
@@ -51,6 +52,7 @@ type SyncHandler struct {
 	authz             *authz.Engine               // nil = no enforcement
 	usageTracker      usage.UsageTracker          // nil = no usage tracking
 	maxBodyBytes      int64                       // max request body on the JSON path; default 1 MiB
+	priorityMatch     config.PolicyMatch          // identity that also grants the priority lane
 	priorityHeader    string                      // HTTP header that grants access to the reserved sync capacity pool (e.g. "X-Priority")
 	breaker           BackendHealth               // nil = no circuit-breaker-driven fallback
 	poolSemaphore     *concurrency.ModelSemaphore // nil = no backend_pools concurrency limit
@@ -121,6 +123,13 @@ func (h *SyncHandler) WithSemaphore(s *concurrency.ModelSemaphore) *SyncHandler 
 // Mirrors the header used by the async job handler for queue-jump priority.
 func (h *SyncHandler) WithPriorityHeader(header string) *SyncHandler {
 	h.priorityHeader = header
+	return h
+}
+
+// WithPriorityMatch grants the reserved capacity pool to callers whose identity
+// matches, in addition to the priority header. Empty = header only.
+func (h *SyncHandler) WithPriorityMatch(m config.PolicyMatch) *SyncHandler {
+	h.priorityMatch = m
 	return h
 }
 
@@ -331,7 +340,7 @@ func (h *SyncHandler) handleMultipart(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if h.semaphore != nil {
-		isPriority := h.priorityHeader != "" && r.Header.Get(h.priorityHeader) != ""
+		isPriority := authz.IsPriority(r, h.priorityHeader, h.priorityMatch)
 		acquired, usedReserved := h.semaphore.TryAcquire(def.Model, isPriority)
 		if !acquired {
 			writeError(w, http.StatusServiceUnavailable, "model too busy, retry later")
@@ -502,7 +511,7 @@ func (h *SyncHandler) handleJSONLimit(w http.ResponseWriter, r *http.Request, li
 	}
 
 	if h.semaphore != nil {
-		isPriority := h.priorityHeader != "" && r.Header.Get(h.priorityHeader) != ""
+		isPriority := authz.IsPriority(r, h.priorityHeader, h.priorityMatch)
 		acquired, usedReserved := h.semaphore.TryAcquire(def.Model, isPriority)
 		if !acquired {
 			writeError(w, http.StatusServiceUnavailable, "model too busy, retry later")
@@ -721,7 +730,7 @@ func (h *SyncHandler) proxyToInference(w http.ResponseWriter, r *http.Request, d
 	// here correctly releases on every exit path (success, all-backends-failed,
 	// or a cancelled retry wait).
 	if def.PoolName != "" && h.poolSemaphore != nil {
-		isPriority := h.priorityHeader != "" && r.Header.Get(h.priorityHeader) != ""
+		isPriority := authz.IsPriority(r, h.priorityHeader, h.priorityMatch)
 		acquired, usedReserved := h.poolSemaphore.TryAcquire(def.PoolName, isPriority)
 		if !acquired {
 			metrics.BackendPoolConcurrencyRejectedTotal.WithLabelValues(def.PoolName).Inc()

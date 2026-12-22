@@ -21,8 +21,10 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 
+	"gatewai/gateway/internal/authz"
 	"gatewai/gateway/internal/cache"
 	"gatewai/gateway/internal/concurrency"
+	"gatewai/gateway/internal/config"
 	"gatewai/gateway/internal/guardrails"
 	"gatewai/gateway/internal/llmproxy/provider"
 	"gatewai/gateway/internal/metrics"
@@ -59,6 +61,7 @@ type Handler struct {
 	breaker         *CircuitBreaker             // nil = circuit breaking disabled
 	poolLimiter     ratelimit.PoolChecker       // nil = backend_pools rate limiting disabled
 	poolSemaphore   *concurrency.ModelSemaphore // nil = backend_pools concurrency limiting disabled
+	priorityMatch   config.PolicyMatch          // identity that also grants the priority lane
 	priorityHeader  string                      // HTTP header that grants access to a pool's reserved concurrency slice
 	router          *service.AffinityRouter
 	loadShedder     *LoadShedder // nil = load shedding disabled
@@ -106,6 +109,13 @@ func (h *Handler) WithPoolSemaphore(s *concurrency.ModelSemaphore) *Handler {
 // (mirrors server.priority_header used by the sync per-model semaphore).
 func (h *Handler) WithPriorityHeader(header string) *Handler {
 	h.priorityHeader = header
+	return h
+}
+
+// WithPriorityMatch grants the pool's reserved concurrency to callers whose
+// identity matches, in addition to the priority header. Empty = header only.
+func (h *Handler) WithPriorityMatch(m config.PolicyMatch) *Handler {
+	h.priorityMatch = m
 	return h
 }
 
@@ -294,7 +304,7 @@ func (h *Handler) ServeJSON(w http.ResponseWriter, r *http.Request, def *service
 		return
 	}
 	if def.PoolName != "" && h.poolSemaphore != nil {
-		isPriority := h.priorityHeader != "" && r.Header.Get(h.priorityHeader) != ""
+		isPriority := authz.IsPriority(r, h.priorityHeader, h.priorityMatch)
 		acquired, usedReserved := h.poolSemaphore.TryAcquire(def.PoolName, isPriority)
 		if !acquired {
 			metrics.BackendPoolConcurrencyRejectedTotal.WithLabelValues(def.PoolName).Inc()
@@ -666,7 +676,7 @@ func (h *Handler) serveStream(w http.ResponseWriter, r *http.Request, def *servi
 		return
 	}
 	if def.PoolName != "" && h.poolSemaphore != nil {
-		isPriority := h.priorityHeader != "" && r.Header.Get(h.priorityHeader) != ""
+		isPriority := authz.IsPriority(r, h.priorityHeader, h.priorityMatch)
 		acquired, usedReserved := h.poolSemaphore.TryAcquire(def.PoolName, isPriority)
 		if !acquired {
 			metrics.BackendPoolConcurrencyRejectedTotal.WithLabelValues(def.PoolName).Inc()

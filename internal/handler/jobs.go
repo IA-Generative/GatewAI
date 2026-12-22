@@ -71,9 +71,10 @@ type JobHandler struct {
 	registry              *service.Registry
 	store                 s3Store // reuses the interface defined in sync.go
 	redis                 asyncJobStore
-	priorityHeader        string            // HTTP header that triggers high-priority routing (e.g. "X-Priority")
-	consumerHeader        string            // HTTP header identifying the API consumer (e.g. "X-Consumer-Username")
-	rateLimiter           ratelimit.Checker // nil = no rate limiting
+	priorityMatch         config.PolicyMatch // identity that also triggers high-priority routing
+	priorityHeader        string             // HTTP header that triggers high-priority routing (e.g. "X-Priority")
+	consumerHeader        string             // HTTP header identifying the API consumer (e.g. "X-Consumer-Username")
+	rateLimiter           ratelimit.Checker  // nil = no rate limiting
 	lifecycle             config.LifecycleConfig
 	concurrentLimiter     ratelimit.ConcurrentChecker     // nil = no concurrent limit
 	processingTimeLimiter ratelimit.ProcessingTimeChecker // nil = no processing time limit
@@ -112,6 +113,13 @@ func NewJobHandler(
 		lifecycle:      lifecycle,
 		idempotencyTTL: 24 * time.Hour,
 	}
+}
+
+// WithPriorityMatch routes jobs from callers whose identity matches to the
+// priority queue, in addition to the priority header. Empty = header only.
+func (h *JobHandler) WithPriorityMatch(m config.PolicyMatch) *JobHandler {
+	h.priorityMatch = m
+	return h
 }
 
 // WithConcurrentLimiter sets the concurrent job limiter and the user-type header name.
@@ -512,7 +520,7 @@ func (h *JobHandler) Submit(w http.ResponseWriter, r *http.Request) {
 		return //nolint:nilerr
 	}
 
-	priority := h.priorityHeader != "" && r.Header.Get(h.priorityHeader) != ""
+	priority := authz.IsPriority(r, h.priorityHeader, h.priorityMatch)
 	mode := "async"
 	if priority {
 		mode = "async-priority"

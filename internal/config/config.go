@@ -385,6 +385,11 @@ type RateLimitRule struct {
 	Limit        RateLimitConfig `yaml:"limit"`
 }
 
+// IsEmpty reports whether no identity field is set.
+func (m PolicyMatch) IsEmpty() bool {
+	return len(m.Groups)+len(m.Roles)+len(m.Scopes)+len(m.Consumers)+len(m.UserTypes) == 0
+}
+
 func validateRateLimitRules(rules []RateLimitRule, authMode string) error {
 	if len(rules) == 0 {
 		return nil
@@ -401,7 +406,7 @@ func validateRateLimitRules(rules []RateLimitRule, authMode string) error {
 			return fmt.Errorf("rate_limit_rules[%d]: duplicate name %q", i, r.Name)
 		}
 		seen[r.Name] = true
-		if m := r.Match; len(m.Groups)+len(m.Roles)+len(m.Scopes)+len(m.Consumers)+len(m.UserTypes) == 0 {
+		if r.Match.IsEmpty() {
 			return fmt.Errorf("rate_limit_rules[%d] (%s): match must not be empty (it would also catch anonymous callers)", i, r.Name)
 		}
 		l := r.Limit
@@ -446,6 +451,10 @@ type ServerConfig struct {
 	// requests to signal high-priority processing. When a request carries this
 	// header, the job mode is set to "async-priority" for relay-side prioritisation.
 	PriorityHeader string `yaml:"priority_header"`
+	// PriorityMatch grants the priority lane (reserved concurrency, async-priority)
+	// to callers whose identity matches, in addition to PriorityHeader. Empty =
+	// no identity-based priority (it does not match everyone). Requires auth.mode.
+	PriorityMatch PolicyMatch `yaml:"priority_match"`
 	// ConsumerHeader is the HTTP header used to identify the API consumer.
 	// Typically set by APISIX after authentication (e.g. "X-Consumer-Username").
 	// When configured:
@@ -715,9 +724,10 @@ type ServiceConfig struct {
 	// budget of aliases that hit one backend (e.g. "code", "code-1.0" on one pool).
 	// Empty = the budget is keyed by the model name (per-alias, the default).
 	BudgetGroup string `yaml:"budget_group"`
-	// TokenLimits defines per-user-type token budgets for this model's LLM requests.
-	// Maps user type → RateLimitConfig (only token_rate and token_period are used).
-	// "*" acts as fallback when the user_type_header is absent or unmatched.
+	// TokenLimits defines per-identity token budgets for this model's LLM requests.
+	// Keys are a user type or a rate_limit_rules name (the first matching rule with
+	// an entry wins, else the user type); "*" is the fallback. Only token_rate and
+	// token_period are used.
 	// Applied independently from rate_limits; both can reject the same request.
 	TokenLimits map[string]RateLimitConfig `yaml:"token_limits"`
 	// InputAdapter converts a multipart file upload into the backend's request body
@@ -1106,6 +1116,9 @@ func (c *Config) validate() error {
 	}
 	if err := validateRateLimitRules(c.RateLimitRules, c.Auth.Mode); err != nil {
 		return err
+	}
+	if !c.Server.PriorityMatch.IsEmpty() && c.Auth.Mode == "" {
+		return fmt.Errorf("server.priority_match requires auth.mode to be set: it matches on the authenticated identity")
 	}
 	if err := validateLoadShedding("load_shedding", c.LoadShedding, c.Auth.Mode); err != nil {
 		return err

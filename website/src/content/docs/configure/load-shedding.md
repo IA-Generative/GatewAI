@@ -70,7 +70,7 @@ For a request to a pool with a current saturation sample:
 disconnects while delayed is dropped. The check runs before the pool concurrency slot is taken, so
 a shed request never holds capacity; response-cache hits are served before it.
 
-Requests carrying the priority header (reserved pool slots) are **not** exempt: the shed check runs
+Requests in the priority lane (header or [`server.priority_match`](./priority-routing#identity-based-priority-priority_match)) are **not** exempt: the shed check runs
 before the reserved-slot acquire. Identity-based priority exemption is a later slice.
 
 ## Signal and degrade-off

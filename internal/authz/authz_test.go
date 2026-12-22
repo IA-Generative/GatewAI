@@ -1,6 +1,8 @@
 package authz_test
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"gatewai/gateway/internal/auth"
@@ -456,5 +458,42 @@ func TestResolveClass(t *testing.T) {
 	}
 	if authz.ResolveClass(principal([]string{"free"}, nil, nil, "a", ""), nil) != nil {
 		t.Error("no classes must resolve to nil")
+	}
+}
+
+func TestIsPriority(t *testing.T) {
+	withP := func(p *auth.Principal, hdr string) *http.Request {
+		r := httptest.NewRequest(http.MethodPost, "/", nil)
+		if hdr != "" {
+			r.Header.Set("X-Priority", hdr)
+		}
+		if p != nil {
+			r = r.WithContext(auth.WithPrincipal(r.Context(), p))
+		}
+		return r
+	}
+	vip := config.PolicyMatch{Groups: []string{"vip"}}
+	tests := []struct {
+		name   string
+		r      *http.Request
+		header string
+		match  config.PolicyMatch
+		want   bool
+	}{
+		{"header set", withP(nil, "1"), "X-Priority", config.PolicyMatch{}, true},
+		{"header unconfigured ignores value", withP(nil, "1"), "", config.PolicyMatch{}, false},
+		{"group match", withP(principal([]string{"vip"}, nil, nil, "c", ""), ""), "X-Priority", vip, true},
+		{"group mismatch", withP(principal([]string{"other"}, nil, nil, "c", ""), ""), "X-Priority", vip, false},
+		{"no principal, non-empty match", withP(nil, ""), "X-Priority", vip, false},
+		{"empty match grants nobody", withP(principal([]string{"vip"}, nil, nil, "c", ""), ""), "X-Priority", config.PolicyMatch{}, false},
+		{"header OR mismatch", withP(principal([]string{"other"}, nil, nil, "c", ""), "1"), "X-Priority", vip, true},
+		{"role match", withP(principal(nil, []string{"sa"}, nil, "c", ""), ""), "", config.PolicyMatch{Roles: []string{"sa"}}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := authz.IsPriority(tt.r, tt.header, tt.match); got != tt.want {
+				t.Errorf("IsPriority = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }

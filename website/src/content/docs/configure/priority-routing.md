@@ -26,6 +26,19 @@ server:
 
 When the header is present in a `POST /jobs/{service_type}` request, the job is marked `priority: true` and inserted at the head of the queue. Leave the field empty to disable priority routing.
 
+### Identity-based priority (`priority_match`)
+
+Priority can also be granted by caller identity instead of (or in addition to) the header. `server.priority_match` uses the same `match` grammar as [policies](./access-control) (`groups`, `roles`, `scopes`, `consumers`, `user_types`) and requires `auth.mode`:
+
+```yaml
+server:
+  priority_header: "X-Priority"
+  priority_match:
+    groups: [premium]
+```
+
+A request is priority when the header is set **or** the authenticated principal matches. An empty or absent `priority_match` grants identity-based priority to nobody (unlike policy rules, where an empty match means everyone). It applies to async queue-jump, the reserved sync pool and backend-pool reserved concurrency, and is hot-reloaded.
+
 ## Sync requests
 
 `server.priority_header` also gates access to a **reserved sync concurrency pool** via `priority_reserved_sync` (per service, see [Service registry](service-registry.md#reserving-capacity-for-priority-requests-priority_reserved_sync)). This is a distinct mechanism from the async queue-jump above — sync requests have no queue to jump, so priority instead reserves part of the model's `max_concurrent_sync` capacity exclusively for requests carrying the header, rather than reordering anything. Both mechanisms are triggered by the same header, so a single upstream signal (e.g. an APISIX plugin setting `X-Priority` based on the caller's role) drives priority behavior across both the async and sync paths.

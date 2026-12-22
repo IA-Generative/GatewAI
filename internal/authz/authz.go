@@ -12,6 +12,7 @@
 package authz
 
 import (
+	"net/http"
 	"path/filepath"
 
 	"gatewai/gateway/internal/auth"
@@ -199,6 +200,20 @@ func ResolveClass(p *auth.Principal, classes []config.LoadShedClass) *config.Loa
 		}
 	}
 	return nil
+}
+
+// IsPriority reports whether the request is in the priority lane: the boolean
+// header is set, or the caller's Principal satisfies match. An empty match grants
+// no identity-based priority (unlike Matches, where empty matches everyone).
+func IsPriority(r *http.Request, header string, match config.PolicyMatch) bool {
+	if header != "" && r.Header.Get(header) != "" {
+		return true
+	}
+	if match.IsEmpty() {
+		return false
+	}
+	p, _ := auth.FromContext(r.Context())
+	return p != nil && matchIdentity(p, match)
 }
 
 // Matches reports whether the principal satisfies m (same semantics as policy
