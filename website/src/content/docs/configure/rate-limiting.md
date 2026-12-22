@@ -83,6 +83,29 @@ rate_limits:
 rl:{consumer}:{service_type}:{user_type}
 ```
 
+### Identity-matched rules
+
+`rate_limits` keys on the `user_type` header, which is empty under `auth.mode: oauth2`. `rate_limit_rules` targets the full authenticated identity (groups, roles, scopes, consumers, user types — the same `match` grammar as [policies](./access-control)) and works in both `proxy` and `oauth2` modes. It requires `auth.mode`.
+
+```yaml
+rate_limit_rules:                  # ordered, first match wins
+  - name: premium                  # required, unique
+    match: { groups: [premium] }   # must not be empty
+    service_types: [llm]           # optional; omitted = all service types
+    limit:
+      rate: 100
+      period: 1m
+      token_rate: 500000
+      token_period: 24h
+      max_concurrent: 4
+      processing_time: 3600
+      processing_period: 1h
+```
+
+`limit` accepts every `rate_limits` field (request rate, token budget, `max_concurrent`, `processing_time`), validated the same way. The first rule whose `match` and `service_types` fit the caller **replaces** the `rate_limits` lookup for that request; callers matching no rule (and anonymous callers) fall through to `rate_limits` unchanged. A rule may cover a service type that has no `rate_limits` entry.
+
+When a rule matches, its **name** takes the place of `user_type` in the Redis keys (`rl:{consumer}:{service_type}:{rule}`, and the `trl:`/`ptrl:`/`jc:` equivalents) and in the `user_type` metric label. Avoid naming a rule after a `user_type` value, as the two would share counters. Async jobs record the matched rule so completion-time token and processing-time accounting lands in the same bucket. Rules are hot-reloadable.
+
 ---
 
 ## Token-budget limiting

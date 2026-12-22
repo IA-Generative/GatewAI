@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -183,14 +184,26 @@ func (h *RelayCompleteHandler) ProcessCompletion(ctx context.Context, jobID stri
 // delivery. Callers must have won the completion claim first.
 func (h *RelayCompleteHandler) runCompletionWork(ctx context.Context, job *model.Job) {
 	if h.processingTimeLimiter != nil && job.ProcessingTime > 0 {
-		if err := h.processingTimeLimiter.AddProcessingTime(ctx, job.ConsumerName, job.UserType, job.ServiceType, job.ProcessingTime); err != nil {
+		bucket := job.UserType
+		if job.RateBucket != "" {
+			bucket = job.RateBucket
+		}
+		ptCtx := ctx
+		if job.PolicyLimits != nil {
+			ptCtx = ratelimit.WithPolicyLimits(ctx, job.PolicyLimits)
+		}
+		if err := h.processingTimeLimiter.AddProcessingTime(ptCtx, job.ConsumerName, bucket, job.ServiceType, job.ProcessingTime); err != nil {
 			slog.ErrorContext(ctx, "relaycomplete: failed to add processing time", "job_id", job.ID, "error", err)
 		}
 	}
 
 	totalTokens := job.PromptTokens + job.CompletionTokens
 	if h.tokenLimiter != nil && totalTokens > 0 {
-		if err := h.tokenLimiter.AddTokensFor(ctx, job.ConsumerName, job.UserType, job.ServiceType, int(totalTokens)); err != nil {
+		tkCtx := ctx
+		if job.PolicyLimits != nil {
+			tkCtx = ratelimit.WithPolicyLimits(ctx, job.PolicyLimits)
+		}
+		if err := h.tokenLimiter.AddTokensFor(tkCtx, job.ConsumerName, cmp.Or(job.RateBucket, job.UserType), job.ServiceType, int(totalTokens)); err != nil {
 			slog.ErrorContext(ctx, "relaycomplete: failed to add tokens", "job_id", job.ID, "error", err)
 		}
 	}

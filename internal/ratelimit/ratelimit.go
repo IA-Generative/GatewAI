@@ -28,6 +28,18 @@
 //	rlp:{consumer}:{service_type}
 //	trlp:{consumer}:{service_type}
 //
+// Identity-matched rules (rate_limit_rules) are resolved ahead of the user_type
+// lookup: when a rule matches the authenticated principal, its name replaces the
+// user_type segment of every key above (rl:/trl:/ptrl:/jc:) and the user_type
+// metric label, and its limit replaces the legacy entry. Avoid naming a rule
+// after a user_type value, as the two would share buckets.
+//
+// A policy rule's max_concurrent and processing_time are enforced as extra gates
+// under their own keys, ANDed with the service-level ones:
+//
+//	jcp:{consumer}:{service_type}
+//	ptrlp:{consumer}:{service_type}
+//
 // Anonymous consumers (no consumer header) are always allowed by the policy
 // layer (cannot enforce per-member limits without a stable identity).
 //
@@ -42,10 +54,13 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 
+	"gatewai/gateway/internal/auth"
+	"gatewai/gateway/internal/authz"
 	"gatewai/gateway/internal/config"
 	"gatewai/gateway/internal/metrics"
 )
@@ -161,6 +176,68 @@ type Limiter struct {
 	// (post-construction, mirroring main.go's other With*-style wiring).
 	poolLimits       map[string]config.RateLimitConfig
 	poolMemberLimits map[string]map[string]config.RateLimitConfig
+	rules            []config.RateLimitRule
+}
+
+// SetRules installs the ordered identity-matched rate_limit_rules.
+func (l *Limiter) SetRules(rules []config.RateLimitRule) {
+	l.rules = rules
+}
+
+func ruleApplies(r config.RateLimitRule, serviceType string) bool {
+	return len(r.ServiceTypes) == 0 || slices.Contains(r.ServiceTypes, serviceType)
+}
+
+// MatchedRule returns the name of the rate_limit_rules entry governing the
+// request, or "" when none applies (legacy user_type resolution).
+func (l *Limiter) MatchedRule(r *http.Request, serviceType string) string {
+	if len(l.rules) == 0 {
+		return ""
+	}
+	p, _ := auth.FromContext(r.Context())
+	if p == nil {
+		return ""
+	}
+	for _, rule := range l.rules {
+		if ruleApplies(rule, serviceType) && authz.Matches(p, rule.Match) {
+			return rule.Name
+		}
+	}
+	return ""
+}
+
+// cfgForBucket resolves the limit config for a stored bucket (a rule name or a
+// user_type) when no request is available (async completion).
+func (l *Limiter) cfgForBucket(serviceType, bucket string) (config.RateLimitConfig, bool) {
+	for _, rule := range l.rules {
+		if rule.Name == bucket && ruleApplies(rule, serviceType) {
+			return rule.Limit, true
+		}
+	}
+	keyLimits, ok := l.limits[serviceType]
+	if !ok {
+		return config.RateLimitConfig{}, false
+	}
+	cfg, ok := keyLimits[bucket]
+	if !ok {
+		cfg, ok = keyLimits["*"]
+	}
+	return cfg, ok
+}
+
+// policyLimitsFor returns the policy limits for ctx, falling back to the
+// request's own context (callers may pass a detached ctx). Nil for anonymous.
+func policyLimitsFor(ctx context.Context, r *http.Request, consumer string) *config.RateLimitConfig {
+	if consumer == "anonymous" {
+		return nil
+	}
+	if p := policyLimitsFromContext(ctx); p != nil {
+		return p
+	}
+	if r != nil {
+		return policyLimitsFromContext(r.Context())
+	}
+	return nil
 }
 
 // tokenCheckScript reads the current window token count.
@@ -287,7 +364,20 @@ func (l *Limiter) resolveFromMap(r *http.Request, key string, limitsMap map[stri
 // RateLimitConfig entry for serviceType. Falls back to "*" when the request's
 // user-type header is absent or has no explicit entry.
 func (l *Limiter) resolveIdentity(r *http.Request, serviceType string) (consumer, userType string, cfg config.RateLimitConfig) {
-	return l.resolveFromMap(r, serviceType, l.limits)
+	consumer, userType, cfg = l.resolveFromMap(r, serviceType, l.limits)
+	if len(l.rules) == 0 {
+		return consumer, userType, cfg
+	}
+	p, _ := auth.FromContext(r.Context())
+	if p == nil {
+		return consumer, userType, cfg
+	}
+	for _, rule := range l.rules {
+		if ruleApplies(rule, serviceType) && authz.Matches(p, rule.Match) {
+			return consumer, rule.Name, rule.Limit
+		}
+	}
+	return consumer, userType, cfg
 }
 
 // Check evaluates the rate limit for the given request and service type.
@@ -299,12 +389,12 @@ func (l *Limiter) Check(ctx context.Context, r *http.Request, serviceType string
 	// when no rate_limits are configured for this service type).
 	var svcResult CheckResult
 
-	if _, ok := l.limits[serviceType]; !ok {
-		// No config for this service type → service check always allowed.
-		svcResult = CheckResult{Allowed: true}
-	} else if rlCfg.Rate == 0 {
+	if rlCfg.Rate == 0 {
 		// rate: 0 is the sentinel for "no limit" — allow without touching Redis.
-		metrics.RateLimitRequestsTotal.WithLabelValues(serviceType, userType, "allowed").Inc()
+		// Only service types with a legacy entry count toward the metric.
+		if _, ok := l.limits[serviceType]; ok {
+			metrics.RateLimitRequestsTotal.WithLabelValues(serviceType, userType, "allowed").Inc()
+		}
 		svcResult = CheckResult{Allowed: true, Limit: 0}
 	} else {
 		period, err := time.ParseDuration(rlCfg.Period)
@@ -723,14 +813,21 @@ const concurrentSlotTTL = 300 // 5 minutes
 
 // CheckConcurrent implements ConcurrentChecker.
 // Counts pending+processing jobs from the sorted set plus any in-flight slots
-// from concurrent submitters. Atomically reserves a slot when allowed.
+// from concurrent submitters. Atomically reserves a slot when allowed. A policy
+// max_concurrent from ctx is a second gate (own in-flight key); both must pass,
+// and the first reservation is rolled back if the second rejects.
 func (l *Limiter) CheckConcurrent(ctx context.Context, r *http.Request, serviceType string) (CheckResult, error) {
 	consumer, userType, rlCfg := l.resolveIdentity(r, serviceType)
 
-	if _, ok := l.limits[serviceType]; !ok {
+	pol := policyLimitsFor(ctx, r, consumer)
+	if pol != nil && pol.MaxConcurrent <= 0 {
+		pol = nil
+	}
+
+	if _, ok := l.limits[serviceType]; !ok && rlCfg.MaxConcurrent == 0 && pol == nil {
 		return CheckResult{Allowed: true}, nil
 	}
-	if rlCfg.MaxConcurrent == 0 {
+	if rlCfg.MaxConcurrent == 0 && pol == nil {
 		metrics.ConcurrentJobChecksTotal.WithLabelValues(serviceType, userType, "allowed").Inc()
 		return CheckResult{Allowed: true}, nil
 	}
@@ -741,9 +838,44 @@ func (l *Limiter) CheckConcurrent(ctx context.Context, r *http.Request, serviceT
 
 	consumerJobsKey := fmt.Sprintf("consumer:%s:jobs", consumer)
 	inflightKey := fmt.Sprintf("jc:%s:%s:%s", consumer, serviceType, userType)
+
+	result := CheckResult{Allowed: true}
+	if rlCfg.MaxConcurrent > 0 {
+		res, err := l.reserveSlot(ctx, consumerJobsKey, inflightKey, serviceType, userType, rlCfg.MaxConcurrent)
+		if err != nil {
+			return CheckResult{Allowed: true}, err
+		}
+		if !res.Allowed || pol == nil {
+			return res, nil
+		}
+		result = res
+	}
+
+	polKey := fmt.Sprintf("jcp:%s:%s", consumer, serviceType)
+	res, err := l.reserveSlot(ctx, consumerJobsKey, polKey, serviceType, "policy", pol.MaxConcurrent)
+	if err != nil || !res.Allowed {
+		// Never leak the service-level slot taken above.
+		if rlCfg.MaxConcurrent > 0 {
+			if relErr := releaseSlotScript.Run(ctx, l.rdb, []string{inflightKey}).Err(); relErr != nil {
+				metrics.RateLimitErrorsTotal.WithLabelValues(serviceType).Inc()
+			}
+		}
+		if err != nil {
+			return CheckResult{Allowed: true}, err
+		}
+		return res, nil
+	}
+	if rlCfg.MaxConcurrent > 0 {
+		return result, nil
+	}
+	return res, nil
+}
+
+// reserveSlot runs the check-and-reserve script for one in-flight key.
+func (l *Limiter) reserveSlot(ctx context.Context, jobsKey, inflightKey, serviceType, label string, max int) (CheckResult, error) {
 	vals, err := checkAndReserveScript.Run(ctx, l.rdb,
-		[]string{consumerJobsKey, inflightKey},
-		rlCfg.MaxConcurrent, serviceType, concurrentSlotTTL,
+		[]string{jobsKey, inflightKey},
+		max, serviceType, concurrentSlotTTL,
 	).Int64Slice()
 	if err != nil {
 		metrics.RateLimitErrorsTotal.WithLabelValues(serviceType).Inc()
@@ -752,54 +884,89 @@ func (l *Limiter) CheckConcurrent(ctx context.Context, r *http.Request, serviceT
 
 	current := vals[0]
 	allowed := vals[1] == 1
-	remaining := int(int64(rlCfg.MaxConcurrent) - current)
+	remaining := int(int64(max) - current)
 	if remaining < 0 {
 		remaining = 0
 	}
 
-	result := "allowed"
+	outcome := "allowed"
 	if !allowed {
-		result = "rejected"
+		outcome = "rejected"
 	}
-	metrics.ConcurrentJobChecksTotal.WithLabelValues(serviceType, userType, result).Inc()
+	metrics.ConcurrentJobChecksTotal.WithLabelValues(serviceType, label, outcome).Inc()
 
-	return CheckResult{
-		Allowed:   allowed,
-		Limit:     rlCfg.MaxConcurrent,
-		Remaining: remaining,
-	}, nil
+	return CheckResult{Allowed: allowed, Limit: max, Remaining: remaining}, nil
 }
 
 // ReleaseSlot implements ConcurrentChecker.
-// Decrements the in-flight counter after SaveJob completes.
+// Decrements the in-flight counter(s) after SaveJob completes.
 func (l *Limiter) ReleaseSlot(ctx context.Context, r *http.Request, serviceType string) error {
 	consumer, userType, rlCfg := l.resolveIdentity(r, serviceType)
-	if rlCfg.MaxConcurrent == 0 || consumer == "anonymous" {
+	if consumer == "anonymous" {
 		return nil
 	}
-	key := fmt.Sprintf("jc:%s:%s:%s", consumer, serviceType, userType)
-	if err := releaseSlotScript.Run(ctx, l.rdb, []string{key}).Err(); err != nil {
-		metrics.RateLimitErrorsTotal.WithLabelValues(serviceType).Inc()
-		return fmt.Errorf("release slot script: %w", err)
+	var firstErr error
+	if rlCfg.MaxConcurrent > 0 {
+		key := fmt.Sprintf("jc:%s:%s:%s", consumer, serviceType, userType)
+		if err := releaseSlotScript.Run(ctx, l.rdb, []string{key}).Err(); err != nil {
+			metrics.RateLimitErrorsTotal.WithLabelValues(serviceType).Inc()
+			firstErr = fmt.Errorf("release slot script: %w", err)
+		}
 	}
-	return nil
+	if pol := policyLimitsFor(ctx, r, consumer); pol != nil && pol.MaxConcurrent > 0 {
+		key := fmt.Sprintf("jcp:%s:%s", consumer, serviceType)
+		if err := releaseSlotScript.Run(ctx, l.rdb, []string{key}).Err(); err != nil {
+			metrics.RateLimitErrorsTotal.WithLabelValues(serviceType).Inc()
+			if firstErr == nil {
+				firstErr = fmt.Errorf("release policy slot script: %w", err)
+			}
+		}
+	}
+	return firstErr
 }
 
-// CheckProcessingTime implements ProcessingTimeChecker.
+// CheckProcessingTime implements ProcessingTimeChecker. A policy processing_time
+// from ctx is an additional gate under its own key.
 func (l *Limiter) CheckProcessingTime(ctx context.Context, r *http.Request, serviceType string) (CheckResult, error) {
 	consumer, userType, cfg := l.resolveIdentity(r, serviceType)
-	if cfg.ProcessingTime == 0 {
-		return CheckResult{Allowed: true}, nil
+
+	svcResult := CheckResult{Allowed: true}
+	if cfg.ProcessingTime > 0 {
+		key := fmt.Sprintf("ptrl:%s:%s:%s", consumer, serviceType, userType)
+		res, err := l.checkProcessingBudget(ctx, key, cfg.ProcessingTime, cfg.ProcessingPeriod, serviceType, userType)
+		if err != nil || !res.Allowed {
+			return res, err
+		}
+		svcResult = res
 	}
 
-	period, err := time.ParseDuration(cfg.ProcessingPeriod)
+	pol := policyLimitsFor(ctx, r, consumer)
+	if pol == nil || pol.ProcessingTime <= 0 {
+		return svcResult, nil
+	}
+	polKey := fmt.Sprintf("ptrlp:%s:%s", consumer, serviceType)
+	res, err := l.checkProcessingBudget(ctx, polKey, pol.ProcessingTime, pol.ProcessingPeriod, serviceType, "policy")
+	if err != nil {
+		// Fail open on a bad policy period, like the other policy gates.
+		return svcResult, nil
+	}
+	if !res.Allowed {
+		return res, nil
+	}
+	if svcResult.Limit > 0 {
+		return svcResult, nil
+	}
+	return res, nil
+}
+
+func (l *Limiter) checkProcessingBudget(ctx context.Context, key string, limit int, periodStr, serviceType, label string) (CheckResult, error) {
+	period, err := time.ParseDuration(periodStr)
 	if err != nil {
 		metrics.TokenRatelimitErrorsTotal.WithLabelValues("pt:" + serviceType).Inc()
-		return CheckResult{Allowed: true}, fmt.Errorf("parse processing_period %q: %w", cfg.ProcessingPeriod, err)
+		return CheckResult{Allowed: true}, fmt.Errorf("parse processing_period %q: %w", periodStr, err)
 	}
 
-	key := fmt.Sprintf("ptrl:%s:%s:%s", consumer, serviceType, userType)
-	raw, err := tokenCheckScript.Run(ctx, l.rdb, []string{key}, cfg.ProcessingTime).Slice()
+	raw, err := tokenCheckScript.Run(ctx, l.rdb, []string{key}, limit).Slice()
 	if err != nil {
 		metrics.TokenRatelimitErrorsTotal.WithLabelValues("pt:" + serviceType).Inc()
 		return CheckResult{Allowed: true}, nil // fail-open
@@ -807,17 +974,17 @@ func (l *Limiter) CheckProcessingTime(ctx context.Context, r *http.Request, serv
 
 	count := raw[0].(int64)
 	ttl := raw[1].(int64)
-	allowed := count < int64(cfg.ProcessingTime)
-	remaining := cfg.ProcessingTime - int(count)
+	allowed := count < int64(limit)
+	remaining := limit - int(count)
 	if remaining < 0 {
 		remaining = 0
 	}
 
-	result := "allowed"
+	outcome := "allowed"
 	if !allowed {
-		result = "rejected"
+		outcome = "rejected"
 	}
-	metrics.ProcessingTimeChecksTotal.WithLabelValues(serviceType, userType, result).Inc()
+	metrics.ProcessingTimeChecksTotal.WithLabelValues(serviceType, label, outcome).Inc()
 
 	var resetAfter time.Duration
 	if !allowed {
@@ -830,43 +997,43 @@ func (l *Limiter) CheckProcessingTime(ctx context.Context, r *http.Request, serv
 
 	return CheckResult{
 		Allowed:    allowed,
-		Limit:      cfg.ProcessingTime,
+		Limit:      limit,
 		Remaining:  remaining,
 		ResetAfter: resetAfter,
 	}, nil
 }
 
-// AddProcessingTime implements ProcessingTimeChecker.
+// AddProcessingTime implements ProcessingTimeChecker. userType is the bucket
+// recorded at check time (a rate_limit_rules name or a user_type). Policy
+// limits, when present in ctx, accumulate into their own key as well.
 func (l *Limiter) AddProcessingTime(ctx context.Context, consumer, userType, serviceType string, seconds float64) error {
 	if seconds <= 0 {
 		return nil
 	}
-	keyLimits, ok := l.limits[serviceType]
-	if !ok {
-		return nil
-	}
-	cfg, ok := keyLimits[userType]
-	if !ok {
-		cfg, ok = keyLimits["*"]
-	}
-	if !ok || cfg.ProcessingTime == 0 {
-		return nil
-	}
-
-	period, err := time.ParseDuration(cfg.ProcessingPeriod)
-	if err != nil {
-		return fmt.Errorf("parse processing_period %q: %w", cfg.ProcessingPeriod, err)
-	}
-
-	key := fmt.Sprintf("ptrl:%s:%s:%s", consumer, serviceType, userType)
 	delta := int(math.Ceil(seconds))
-	if err := tokenAddScript.Run(ctx, l.rdb, []string{key},
-		int(period.Seconds()),
-		delta,
-	).Err(); err != nil {
-		metrics.TokenRatelimitErrorsTotal.WithLabelValues("pt:" + serviceType).Inc()
+
+	var firstErr error
+	if cfg, ok := l.cfgForBucket(serviceType, userType); ok && cfg.ProcessingTime > 0 {
+		period, err := time.ParseDuration(cfg.ProcessingPeriod)
+		if err != nil {
+			firstErr = fmt.Errorf("parse processing_period %q: %w", cfg.ProcessingPeriod, err)
+		} else {
+			key := fmt.Sprintf("ptrl:%s:%s:%s", consumer, serviceType, userType)
+			if err := tokenAddScript.Run(ctx, l.rdb, []string{key}, int(period.Seconds()), delta).Err(); err != nil {
+				metrics.TokenRatelimitErrorsTotal.WithLabelValues("pt:" + serviceType).Inc()
+			}
+		}
 	}
-	return nil
+
+	if pol := policyLimitsFor(ctx, nil, consumer); pol != nil && pol.ProcessingTime > 0 {
+		if period, err := time.ParseDuration(pol.ProcessingPeriod); err == nil {
+			key := fmt.Sprintf("ptrlp:%s:%s", consumer, serviceType)
+			if err := tokenAddScript.Run(ctx, l.rdb, []string{key}, int(period.Seconds()), delta).Err(); err != nil {
+				metrics.TokenRatelimitErrorsTotal.WithLabelValues("pt:" + serviceType).Inc()
+			}
+		}
+	}
+	return firstErr
 }
 
 // QuotaResetter is implemented by Limiter; used by the admin quota-reset endpoint.
@@ -911,6 +1078,7 @@ func (l *Limiter) ResetQuota(ctx context.Context, consumer, serviceType, model s
 	keys = append(keys,
 		fmt.Sprintf("rlp:%s:%s", consumer, serviceType),
 		fmt.Sprintf("trlp:%s:%s", consumer, serviceType),
+		fmt.Sprintf("ptrlp:%s:%s", consumer, serviceType),
 	)
 
 	deleted, err := l.rdb.Del(ctx, keys...).Result()
@@ -947,29 +1115,29 @@ func (l *Limiter) AddTokensFor(ctx context.Context, consumer, userType, serviceT
 	if total <= 0 {
 		return nil
 	}
-	keyLimits, ok := l.limits[serviceType]
-	if !ok {
-		return nil
-	}
-	cfg, ok := keyLimits[userType]
-	if !ok {
-		cfg, ok = keyLimits["*"]
-	}
-	if !ok || cfg.TokenRate == 0 {
-		return nil
+
+	var firstErr error
+	if cfg, ok := l.cfgForBucket(serviceType, userType); ok && cfg.TokenRate > 0 {
+		period, err := time.ParseDuration(cfg.TokenPeriod)
+		if err != nil {
+			firstErr = fmt.Errorf("parse token_period %q: %w", cfg.TokenPeriod, err)
+		} else {
+			key := fmt.Sprintf("trl:%s:%s:%s", consumer, serviceType, userType)
+			if err := tokenAddScript.Run(ctx, l.rdb, []string{key}, int(period.Seconds()), total).Err(); err != nil {
+				metrics.TokenRatelimitErrorsTotal.WithLabelValues(serviceType).Inc()
+			}
+		}
 	}
 
-	period, err := time.ParseDuration(cfg.TokenPeriod)
-	if err != nil {
-		return fmt.Errorf("parse token_period %q: %w", cfg.TokenPeriod, err)
+	// Policy token budget (trlp:) — symmetric with the submit-time CheckTokens
+	// policy branch so async completions actually consume it.
+	if pol := policyLimitsFor(ctx, nil, consumer); pol != nil && pol.TokenRate > 0 {
+		if period, err := time.ParseDuration(pol.TokenPeriod); err == nil {
+			key := fmt.Sprintf("trlp:%s:%s", consumer, serviceType)
+			if err := tokenAddScript.Run(ctx, l.rdb, []string{key}, int(period.Seconds()), total).Err(); err != nil {
+				metrics.TokenRatelimitErrorsTotal.WithLabelValues(serviceType).Inc()
+			}
+		}
 	}
-
-	key := fmt.Sprintf("trl:%s:%s:%s", consumer, serviceType, userType)
-	if err := tokenAddScript.Run(ctx, l.rdb, []string{key},
-		int(period.Seconds()),
-		total,
-	).Err(); err != nil {
-		metrics.TokenRatelimitErrorsTotal.WithLabelValues(serviceType).Inc()
-	}
-	return nil
+	return firstErr
 }

@@ -14,7 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/go-chi/chi/v5"
+	"github.com/redis/go-redis/v9"
 
 	"gatewai/gateway/internal/auth"
 	"gatewai/gateway/internal/authz"
@@ -1577,5 +1579,51 @@ func TestSubmit_InputAdapter_AppliesBackendModel(t *testing.T) {
 				t.Errorf("job.Model (queue key) must stay the alias: %+v", store.savedJob)
 			}
 		})
+	}
+}
+
+// TestSubmit_PolicyMaxConcurrent_EnforcedAndStashed verifies the async path
+// stashes the matched policy rule's limits so max_concurrent is enforced, and
+// persists them on the job for completion-time accounting.
+func TestSubmit_PolicyMaxConcurrent_EnforcedAndStashed(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	t.Cleanup(func() { _ = rdb.Close() })
+	limiter := ratelimit.New(rdb, nil, nil, "X-Consumer", "X-User-Type")
+
+	engine := authz.New(config.PoliciesConfig{Rules: []config.PolicyRule{{
+		AllowModels: []string{"faster-whisper"},
+		Limits:      &config.RateLimitConfig{MaxConcurrent: 1, ProcessingTime: 100, ProcessingPeriod: "1h"},
+	}}})
+	submit := func() (*httptest.ResponseRecorder, *mockAsyncStore) {
+		store := &mockAsyncStore{}
+		req := submitReq(t, "transcription", "faster-whisper", "", "audio.wav", []byte("data"))
+		req.Header.Set("X-Consumer", "alice")
+		req = req.WithContext(auth.WithPrincipal(req.Context(), &auth.Principal{Consumer: "alice", Authenticated: true}))
+		w := httptest.NewRecorder()
+		handler.NewJobHandler(singleOpRegistry(), &mockJobS3{}, store, "", "", nil, config.LifecycleConfig{}).
+			WithAuthz(engine).
+			WithConcurrentLimiter(limiter, "X-User-Type").
+			Submit(w, req)
+		return w, store
+	}
+
+	w, store := submit()
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("first submit: want 202, got %d: %s", w.Code, w.Body.String())
+	}
+	if store.savedJob == nil || store.savedJob.PolicyLimits == nil || store.savedJob.PolicyLimits.ProcessingTime != 100 {
+		t.Fatalf("policy limits not persisted on job: %+v", store.savedJob)
+	}
+	// The slot is released after submit; an active job for the consumer now fills it.
+	mr.Set("job:j1", `{"status":"pending","service_type":"transcription"}`)
+	if _, err := mr.ZAdd("consumer:alice:jobs", 0, "j1"); err != nil {
+		t.Fatal(err)
+	}
+	if w, _ = submit(); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("second submit: want 429 from policy max_concurrent, got %d: %s", w.Code, w.Body.String())
+	}
+	if v, _ := mr.Get("jcp:alice:transcription"); v != "" && v != "0" {
+		t.Errorf("policy in-flight slot leaked: %q", v)
 	}
 }

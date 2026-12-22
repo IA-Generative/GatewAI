@@ -10,6 +10,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 
+	"gatewai/gateway/internal/auth"
 	"gatewai/gateway/internal/config"
 	"gatewai/gateway/internal/ratelimit"
 )
@@ -326,6 +327,27 @@ func TestAddTokensFor_NoLimitConfigured_NoOp(t *testing.T) {
 	}
 	if mr.Exists("trl:alice:transcription:user") {
 		t.Error("expected no Redis key to be created when no limit is configured")
+	}
+}
+
+// TestAddTokensFor_PolicyBudget_Accumulated verifies async completion debits the
+// policy token budget (trlp:), symmetric with the submit-time CheckTokens policy
+// branch — regression guard for the async check-but-never-accumulate gap.
+func TestAddTokensFor_PolicyBudget_Accumulated(t *testing.T) {
+	l, mr := newLimiter(t, nil, "X-Consumer-Username", "X-User-Type")
+	ctx := ratelimit.WithPolicyLimits(context.Background(), &config.RateLimitConfig{TokenRate: 500, TokenPeriod: "1m"})
+	if err := l.AddTokensFor(ctx, "acme", "user", "audio", 120); err != nil {
+		t.Fatalf("AddTokensFor: %v", err)
+	}
+	if !mr.Exists("trlp:acme:audio") {
+		t.Fatal("expected policy token key trlp:acme:audio to exist after async debit")
+	}
+	// Anonymous callers carry no policy budget.
+	if err := l.AddTokensFor(ctx, "anonymous", "user", "audio", 120); err != nil {
+		t.Fatalf("AddTokensFor(anonymous): %v", err)
+	}
+	if mr.Exists("trlp:anonymous:audio") {
+		t.Error("expected no policy token key for anonymous consumer")
 	}
 }
 
@@ -1142,5 +1164,237 @@ func TestCheckModelTokens_Allowed_ExposesReset(t *testing.T) {
 	}
 	if res.ResetAfter <= 0 {
 		t.Errorf("expected ResetAfter > 0 on an allowed check with an active window, got %v", res.ResetAfter)
+	}
+}
+
+func principalReq(consumer string, groups ...string) *http.Request {
+	r := httptest.NewRequest(http.MethodPost, "/", nil)
+	r.Header.Set("X-Consumer", consumer)
+	return r.WithContext(auth.WithPrincipal(r.Context(), &auth.Principal{Consumer: consumer, Groups: groups, Authenticated: true}))
+}
+
+func TestCheck_Rules_ResolutionAndBuckets(t *testing.T) {
+	legacy := map[string]map[string]config.RateLimitConfig{"llm": {"*": {Rate: 100, Period: "1m"}}}
+	rules := []config.RateLimitRule{
+		{Name: "premium", Match: config.PolicyMatch{Groups: []string{"premium"}}, ServiceTypes: []string{"llm"}, Limit: config.RateLimitConfig{Rate: 2, Period: "1m"}},
+		{Name: "any-staff", Match: config.PolicyMatch{Groups: []string{"staff", "premium"}}, Limit: config.RateLimitConfig{Rate: 1, Period: "1m"}},
+	}
+	l, mr := newLimiter(t, legacy, "X-Consumer", "X-User-Type")
+	l.SetRules(rules)
+
+	tests := []struct {
+		name    string
+		req     *http.Request
+		svc     string
+		wantKey string
+		wantLim int
+	}{
+		{"group match, empty user_type", principalReq("a", "premium"), "llm", "rl:a:llm:premium", 2},
+		{"first match wins", principalReq("b", "staff", "premium"), "llm", "rl:b:llm:premium", 2},
+		{"service_types filter falls through to next rule", principalReq("c", "premium"), "audio", "rl:c:audio:any-staff", 1},
+		{"empty service_types = all (no legacy entry)", principalReq("d", "staff"), "audio", "rl:d:audio:any-staff", 1},
+		{"no group match → legacy", principalReq("e", "other"), "llm", "rl:e:llm:*", 100},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res, err := l.Check(context.Background(), tt.req, tt.svc)
+			if err != nil || !res.Allowed || res.Limit != tt.wantLim {
+				t.Fatalf("res=%+v err=%v, want limit %d", res, err, tt.wantLim)
+			}
+			if !mr.Exists(tt.wantKey) {
+				t.Errorf("expected key %s; keys=%v", tt.wantKey, mr.Keys())
+			}
+		})
+	}
+
+	t.Run("no principal → legacy", func(t *testing.T) {
+		r := httptest.NewRequest(http.MethodPost, "/", nil)
+		r.Header.Set("X-Consumer", "f")
+		res, _ := l.Check(context.Background(), r, "llm")
+		if res.Limit != 100 || !mr.Exists("rl:f:llm:*") {
+			t.Errorf("res=%+v keys=%v", res, mr.Keys())
+		}
+	})
+	t.Run("rule enforced past its rate", func(t *testing.T) {
+		req := principalReq("g", "staff")
+		if res, _ := l.Check(context.Background(), req, "audio"); !res.Allowed {
+			t.Fatal("first should pass")
+		}
+		if res, _ := l.Check(context.Background(), req, "audio"); res.Allowed {
+			t.Fatal("second should be rejected (rate 1)")
+		}
+	})
+}
+
+func TestRules_NoRulesConfigured_LegacyUnchanged(t *testing.T) {
+	legacy := map[string]map[string]config.RateLimitConfig{"llm": {"gold": {Rate: 1, Period: "1m"}}}
+	l, mr := newLimiter(t, legacy, "X-Consumer", "X-User-Type")
+	r := principalReq("a", "premium")
+	r.Header.Set("X-User-Type", "gold")
+	l.Check(context.Background(), r, "llm") //nolint
+	if res, _ := l.Check(context.Background(), r, "llm"); res.Allowed {
+		t.Fatal("legacy limit should apply")
+	}
+	if !mr.Exists("rl:a:llm:gold") {
+		t.Errorf("keys=%v", mr.Keys())
+	}
+	if res, _ := l.Check(context.Background(), principalReq("z"), "unknown"); !res.Allowed {
+		t.Fatal("unconfigured service type must stay allowed")
+	}
+}
+
+func TestRules_AllDimensionsEnforced(t *testing.T) {
+	l, mr := newLimiter(t, nil, "X-Consumer", "X-User-Type")
+	l.SetRules([]config.RateLimitRule{{
+		Name:  "vip",
+		Match: config.PolicyMatch{Groups: []string{"vip"}},
+		Limit: config.RateLimitConfig{TokenRate: 10, TokenPeriod: "1h", MaxConcurrent: 1, ProcessingTime: 5, ProcessingPeriod: "1h"},
+	}})
+	ctx := context.Background()
+	req := principalReq("u", "vip")
+
+	// tokens
+	if res, _ := l.CheckTokens(ctx, req, "llm"); !res.Allowed {
+		t.Fatal("tokens: first allowed")
+	}
+	_ = l.AddTokens(ctx, req, "llm", 10)
+	if res, _ := l.CheckTokens(ctx, req, "llm"); res.Allowed {
+		t.Fatal("tokens: should be exhausted")
+	}
+	if !mr.Exists("trl:u:llm:vip") {
+		t.Errorf("token key missing: %v", mr.Keys())
+	}
+
+	// concurrency
+	if res, _ := l.CheckConcurrent(ctx, req, "llm"); !res.Allowed {
+		t.Fatal("concurrent: first allowed")
+	}
+	if res, _ := l.CheckConcurrent(ctx, req, "llm"); res.Allowed {
+		t.Fatal("concurrent: second rejected")
+	}
+	if !mr.Exists("jc:u:llm:vip") {
+		t.Errorf("inflight key missing: %v", mr.Keys())
+	}
+	_ = l.ReleaseSlot(ctx, req, "llm")
+
+	// processing time, accumulated by bucket (the async/sync completion path)
+	if res, _ := l.CheckProcessingTime(ctx, req, "llm"); !res.Allowed {
+		t.Fatal("pt: first allowed")
+	}
+	if got := l.MatchedRule(req, "llm"); got != "vip" {
+		t.Fatalf("MatchedRule=%q", got)
+	}
+	_ = l.AddProcessingTime(ctx, "u", "vip", "llm", 5)
+	if res, _ := l.CheckProcessingTime(ctx, req, "llm"); res.Allowed {
+		t.Fatal("pt: should be exhausted")
+	}
+	// tokens recorded at async completion land in the same bucket
+	_ = l.AddTokensFor(ctx, "u2", "vip", "llm", 10)
+	if !mr.Exists("trl:u2:llm:vip") {
+		t.Errorf("AddTokensFor bucket key missing: %v", mr.Keys())
+	}
+}
+
+func TestCheckConcurrent_PolicyLimit_ANDAndRollback(t *testing.T) {
+	limits := map[string]map[string]config.RateLimitConfig{"audio": {"*": {MaxConcurrent: 5}}}
+	l, mr := newLimiter(t, limits, "X-Consumer", "X-User-Type")
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	req.Header.Set("X-Consumer", "u")
+	ctx := ratelimit.WithPolicyLimits(context.Background(), &config.RateLimitConfig{MaxConcurrent: 1})
+
+	if res, err := l.CheckConcurrent(ctx, req, "audio"); err != nil || !res.Allowed {
+		t.Fatalf("first: %+v %v", res, err)
+	}
+	if v, _ := mr.Get("jc:u:audio:*"); v != "1" {
+		t.Fatalf("legacy slot want 1 got %q", v)
+	}
+	if v, _ := mr.Get("jcp:u:audio"); v != "1" {
+		t.Fatalf("policy slot want 1 got %q", v)
+	}
+
+	// Legacy has room (5) but policy is full: must reject and roll the legacy reservation back.
+	res, err := l.CheckConcurrent(ctx, req, "audio")
+	if err != nil || res.Allowed || res.Limit != 1 {
+		t.Fatalf("second: want policy rejection, got %+v %v", res, err)
+	}
+	if v, _ := mr.Get("jc:u:audio:*"); v != "1" {
+		t.Fatalf("legacy slot leaked after policy rejection: %q", v)
+	}
+	if v, _ := mr.Get("jcp:u:audio"); v != "1" {
+		t.Fatalf("policy slot changed on rejection: %q", v)
+	}
+
+	// ReleaseSlot frees both gates.
+	if err := l.ReleaseSlot(ctx, req, "audio"); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"jc:u:audio:*", "jcp:u:audio"} {
+		if v, _ := mr.Get(k); v != "0" {
+			t.Errorf("%s want 0 after release, got %q", k, v)
+		}
+	}
+	if res, _ := l.CheckConcurrent(ctx, req, "audio"); !res.Allowed {
+		t.Fatal("should be allowed again after release")
+	}
+}
+
+func TestCheckConcurrent_PolicyLimit_NoLegacyEntryAndAnonymous(t *testing.T) {
+	l, mr := newLimiter(t, nil, "X-Consumer", "X-User-Type")
+	ctx := ratelimit.WithPolicyLimits(context.Background(), &config.RateLimitConfig{MaxConcurrent: 1})
+
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	req.Header.Set("X-Consumer", "u")
+	if res, _ := l.CheckConcurrent(ctx, req, "audio"); !res.Allowed {
+		t.Fatal("first allowed")
+	}
+	if res, _ := l.CheckConcurrent(ctx, req, "audio"); res.Allowed {
+		t.Fatal("policy-only gate should reject second")
+	}
+	_ = l.ReleaseSlot(ctx, req, "audio")
+	if v, _ := mr.Get("jcp:u:audio"); v != "0" {
+		t.Errorf("policy slot after release: %q", v)
+	}
+
+	anon := httptest.NewRequest(http.MethodPost, "/", nil)
+	for i := 0; i < 3; i++ {
+		if res, _ := l.CheckConcurrent(ctx, anon, "audio"); !res.Allowed {
+			t.Fatal("anonymous must be skipped")
+		}
+	}
+}
+
+func TestCheckProcessingTime_PolicyLimit(t *testing.T) {
+	limits := map[string]map[string]config.RateLimitConfig{"audio": {"*": {ProcessingTime: 100, ProcessingPeriod: "1h"}}}
+	l, mr := newLimiter(t, limits, "X-Consumer", "X-User-Type")
+	req := httptest.NewRequest(http.MethodPost, "/", nil)
+	req.Header.Set("X-Consumer", "u")
+	ctx := ratelimit.WithPolicyLimits(context.Background(), &config.RateLimitConfig{ProcessingTime: 10, ProcessingPeriod: "1h"})
+
+	if res, _ := l.CheckProcessingTime(ctx, req, "audio"); !res.Allowed {
+		t.Fatal("first allowed")
+	}
+	if err := l.AddProcessingTime(ctx, "u", "*", "audio", 10); err != nil {
+		t.Fatal(err)
+	}
+	if !mr.Exists("ptrl:u:audio:*") || !mr.Exists("ptrlp:u:audio") {
+		t.Fatalf("both keys should accumulate: %v", mr.Keys())
+	}
+	res, _ := l.CheckProcessingTime(ctx, req, "audio")
+	if res.Allowed || res.Limit != 10 {
+		t.Fatalf("policy budget should reject: %+v", res)
+	}
+	// Without policy limits only the roomy legacy budget applies.
+	if res, _ := l.CheckProcessingTime(context.Background(), req, "audio"); !res.Allowed {
+		t.Fatal("legacy budget still has room")
+	}
+
+	// Anonymous skipped, and no accumulation for it.
+	anon := httptest.NewRequest(http.MethodPost, "/", nil)
+	if res, _ := l.CheckProcessingTime(ctx, anon, "audio"); !res.Allowed {
+		t.Fatal("anonymous skipped")
+	}
+	_ = l.AddProcessingTime(ctx, "anonymous", "*", "audio", 50)
+	if mr.Exists("ptrlp:anonymous:audio") {
+		t.Fatal("anonymous must not accumulate policy budget")
 	}
 }
