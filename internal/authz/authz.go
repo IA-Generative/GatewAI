@@ -189,3 +189,14 @@ func contains(haystack []string, needle string) bool {
 	}
 	return false
 }
+
+// ResolveClass returns the first load-shedding class whose Match the principal
+// satisfies, or nil when none does (nil = critical, never shed).
+func ResolveClass(p *auth.Principal, classes []config.LoadShedClass) *config.LoadShedClass {
+	for i := range classes {
+		if matchIdentity(p, classes[i].Match) {
+			return &classes[i]
+		}
+	}
+	return nil
+}

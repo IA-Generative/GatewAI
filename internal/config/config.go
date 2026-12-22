@@ -44,6 +44,95 @@ type Config struct {
 	// failures a backend's circuit opens and it is skipped until a cooldown,
 	// so a dead backend is not hammered on every request. Opt-in (default off).
 	CircuitBreaker CircuitBreakerConfig `yaml:"circuit_breaker"`
+	// LoadShedding delays then rejects lower-priority classes when a
+	// backend_pool's engine metrics show saturation. Opt-in (default off).
+	LoadShedding LoadSheddingConfig `yaml:"load_shedding"`
+}
+
+// LoadSheddingConfig drives tier-aware load shedding for backend_pools served
+// through the LLM proxy. A per-pool block (backend_pools[].load_shedding)
+// replaces this one entirely for that pool.
+type LoadSheddingConfig struct {
+	Enabled bool           `yaml:"enabled"`
+	Signal  LoadShedSignal `yaml:"signal"`
+	// Refresh is how often pool saturation is re-scraped. Global only: the
+	// collector runs one loop at the smallest enabled refresh.
+	Refresh string `yaml:"refresh"`
+	// Classes are evaluated in order, first match wins. Unmatched callers are
+	// critical and never shed.
+	Classes []LoadShedClass `yaml:"classes"`
+	// DelayMax bounds how long a delayed request waits before a 503.
+	DelayMax string `yaml:"delay_max"`
+	// ReleaseMargin (percentage points) is the hysteresis a delayed request
+	// waits below its delay_at before being released.
+	ReleaseMargin int `yaml:"release_margin"`
+}
+
+// LoadShedSignal selects which saturation signals are used.
+type LoadShedSignal struct {
+	// KVCachePerc compares vllm:kv_cache_usage_perc against class thresholds.
+	KVCachePerc bool `yaml:"kv_cache_perc"`
+	// MaxWaiting hard-trips every class to block when the pool's capacity-waiting
+	// request count reaches it. 0 = disabled.
+	MaxWaiting int `yaml:"max_waiting"`
+}
+
+// LoadShedClass is an identity class with kv-cache thresholds (0-100 %).
+type LoadShedClass struct {
+	Name    string      `yaml:"name"`
+	Match   PolicyMatch `yaml:"match"`
+	DelayAt int         `yaml:"delay_at"`
+	BlockAt int         `yaml:"block_at"`
+}
+
+func (l LoadSheddingConfig) RefreshDuration() time.Duration  { return parseDuration(l.Refresh) }
+func (l LoadSheddingConfig) DelayMaxDuration() time.Duration { return parseDuration(l.DelayMax) }
+
+func validateLoadShedding(path string, l LoadSheddingConfig, authMode string) error {
+	if !l.Enabled {
+		return nil
+	}
+	if !l.Signal.KVCachePerc && l.Signal.MaxWaiting <= 0 {
+		return fmt.Errorf("%s.signal: enable kv_cache_perc and/or set max_waiting > 0", path)
+	}
+	if l.Signal.MaxWaiting < 0 {
+		return fmt.Errorf("%s.signal.max_waiting must be >= 0", path)
+	}
+	if l.RefreshDuration() <= 0 {
+		return fmt.Errorf("%s.refresh must be a positive duration", path)
+	}
+	if l.DelayMaxDuration() <= 0 {
+		return fmt.Errorf("%s.delay_max must be a positive duration", path)
+	}
+	if l.ReleaseMargin < 0 || l.ReleaseMargin > 100 {
+		return fmt.Errorf("%s.release_margin must be in [0,100]", path)
+	}
+	if len(l.Classes) == 0 {
+		return fmt.Errorf("%s.classes: at least one class is required", path)
+	}
+	if authMode == "" {
+		return fmt.Errorf("%s requires auth.mode to be set: classes match on the authenticated identity", path)
+	}
+	seen := make(map[string]bool, len(l.Classes))
+	for i, c := range l.Classes {
+		if c.Name == "" {
+			return fmt.Errorf("%s.classes[%d].name must not be empty", path, i)
+		}
+		if seen[c.Name] {
+			return fmt.Errorf("%s.classes[%d]: duplicate name %q", path, i, c.Name)
+		}
+		seen[c.Name] = true
+		if m := c.Match; len(m.Groups)+len(m.Roles)+len(m.Scopes)+len(m.Consumers)+len(m.UserTypes) == 0 {
+			return fmt.Errorf("%s.classes[%d] (%s): match must not be empty (an empty match would also catch anonymous callers; unmatched callers are already critical)", path, i, c.Name)
+		}
+		if c.DelayAt < 0 || c.DelayAt > 100 || c.BlockAt < 0 || c.BlockAt > 100 {
+			return fmt.Errorf("%s.classes[%d] (%s): delay_at and block_at must be in [0,100]", path, i, c.Name)
+		}
+		if c.BlockAt < c.DelayAt {
+			return fmt.Errorf("%s.classes[%d] (%s): block_at must be >= delay_at", path, i, c.Name)
+		}
+	}
+	return nil
 }
 
 // CircuitBreakerConfig tunes the per-backend circuit breaker for the LLM proxy.
@@ -479,6 +568,8 @@ type BackendPoolConfig struct {
 	// "" / "weighted" (default) or "prefix_affinity" (needs vLLM --enable-prefix-caching).
 	RoutingLogic   string                `yaml:"routing_logic"`
 	PrefixAffinity *PrefixAffinityConfig `yaml:"prefix_affinity"`
+	// LoadShedding overrides the global load_shedding block for this pool.
+	LoadShedding *LoadSheddingConfig `yaml:"load_shedding"`
 }
 
 type PrefixAffinityConfig struct {
@@ -964,6 +1055,9 @@ func (c *Config) validate() error {
 			}
 		}
 	}
+	if err := validateLoadShedding("load_shedding", c.LoadShedding, c.Auth.Mode); err != nil {
+		return err
+	}
 	poolNames := make([]string, 0, len(c.BackendPools))
 	for name := range c.BackendPools {
 		poolNames = append(poolNames, name)
@@ -991,6 +1085,11 @@ func (c *Config) validate() error {
 			}
 			if err := validatePoolRateLimit(m.RateLimit); err != nil {
 				return fmt.Errorf("backend_pools[%s].members[%d].rate_limit: %w", name, i, err)
+			}
+		}
+		if pool.LoadShedding != nil {
+			if err := validateLoadShedding("backend_pools["+name+"].load_shedding", *pool.LoadShedding, c.Auth.Mode); err != nil {
+				return err
 			}
 		}
 		if pool.MaxConcurrent < 0 {

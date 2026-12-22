@@ -424,3 +424,37 @@ func TestEngine_Evaluate_FirstMatchingRuleWins(t *testing.T) {
 		t.Errorf("expected first rule's Limits (Rate=5), got %+v", d.Limits)
 	}
 }
+
+func TestResolveClass(t *testing.T) {
+	classes := []config.LoadShedClass{
+		{Name: "bulk", Match: config.PolicyMatch{Groups: []string{"free"}, UserTypes: nil}},
+		{Name: "tier1", Match: config.PolicyMatch{UserTypes: []string{"tier-1"}}},
+		{Name: "std", Match: config.PolicyMatch{Groups: []string{"free", "standard"}}},
+	}
+	tests := []struct {
+		name string
+		p    *auth.Principal
+		want string // "" = nil (critical)
+	}{
+		{"oauth-style group, no user_type", principal([]string{"free"}, nil, nil, "a", ""), "bulk"},
+		{"first match wins over later group match", principal([]string{"standard", "free"}, nil, nil, "a", ""), "bulk"},
+		{"user_type only (proxy mode)", principal(nil, nil, nil, "a", "tier-1"), "tier1"},
+		{"later class", principal([]string{"standard"}, nil, nil, "a", ""), "std"},
+		{"unmatched is critical", principal([]string{"vip"}, nil, nil, "a", "sa"), ""},
+		{"nil principal is critical", nil, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := authz.ResolveClass(tt.p, classes)
+			switch {
+			case tt.want == "" && got != nil:
+				t.Fatalf("got %q, want nil", got.Name)
+			case tt.want != "" && (got == nil || got.Name != tt.want):
+				t.Fatalf("got %v, want %q", got, tt.want)
+			}
+		})
+	}
+	if authz.ResolveClass(principal([]string{"free"}, nil, nil, "a", ""), nil) != nil {
+		t.Error("no classes must resolve to nil")
+	}
+}
